@@ -21,5 +21,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CLI Ergonomics**: `--list`, `--inspect`, `--resume`, `--verify`, `--prune`, and `--print-config`.
 - **Instant Value Receipt**: Visual summary rendered upon loop completion with step counts, duplicate prevention tallies, durations, and cost.
 - **Integration Bridges**: Complete supervisor wrappers for ZeroMCP, HyperGate, ZeroLeak, and AgentTrace.
-- **Byzantine Tri-Model Review Sentinel**: 2-of-3 consensus gate orchestrating Claude Opus 5.5, Codex Astra, and Gemini 4 Argon.
+- **Byzantine Tri-Model Review Sentinel**: 2-of-3 consensus gate orchestrating Claude Opus 5.5, Codex Astra, and Gemini 4 Neon.
 - **Standalone Promotion Engine**: Automated scaffolding to `dist_promoted/ZeroLoop`.
