@@ -10,8 +10,10 @@ import os
 import sys
 import time
 import shutil
+import hashlib
 import tempfile
 import unittest
+import multiprocessing
 from typing import Dict, Any
 
 # Path setup
@@ -24,13 +26,34 @@ from zeroloop import (
     LoopState,
     EventType,
     EventJournal,
+    JournalStore,
     DurableLoop,
     LoopPausedException,
     compute_idempotency_key,
+    resolve_journal_path,
     prune_journals,
     list_loops,
     inspect_loop,
 )
+
+
+def _mp_record_events_worker(db_path: str, zeroloop_dir: str, worker_id: int, count: int) -> int:
+    """Top-level picklable worker for OS multi-process EventJournal contention test."""
+    if zeroloop_dir not in sys.path:
+        sys.path.insert(0, zeroloop_dir)
+    from zeroloop import EventJournal, EventType
+
+    journal = EventJournal(db_path)
+    try:
+        for i in range(count):
+            journal.record_event(
+                EventType.THOUGHT,
+                {"worker": worker_id, "seq": i},
+                step_idx=i,
+            )
+        return count
+    finally:
+        journal.close()
 
 
 class TestZeroLoopCore(unittest.TestCase):
@@ -142,6 +165,7 @@ class TestZeroLoopCore(unittest.TestCase):
         self.assertEqual(side_effect_counter["calls"], 1)
         self.assertEqual(res3["tx_id"], "tx_1")
         self.assertEqual(recovered_loop.duplicate_tool_calls_prevented, 2)
+        recovered_loop.close()
 
     def test_human_in_the_loop_pause_and_resume(self):
         """Asserts clean process exit on pause and state resumption on approval."""
@@ -202,6 +226,80 @@ class TestZeroLoopCore(unittest.TestCase):
         remaining_loops = list_loops(storage_dir=self.test_dir)
         remaining_ids = [l["loop_id"] for l in remaining_loops]
         self.assertIn("prune_loop_paused", remaining_ids)
+
+    def test_multiprocess_concurrent_record_event_chain_integrity(self):
+        """
+        Spawns 4 OS processes concurrently appending 25 events each to the same EventJournal.
+        Verifies BEGIN IMMEDIATE + retry backoff yields 0 lost events and intact SHA-256 chain.
+        """
+        db_path = os.path.join(self.test_dir, "mp_shared_journal.db")
+        # Initialize schema before launching workers
+        init_journal = EventJournal(db_path)
+        init_journal.close()
+
+        ctx = multiprocessing.get_context("spawn")
+        with ctx.Pool(processes=4) as pool:
+            results = pool.starmap(
+                _mp_record_events_worker,
+                [(db_path, ZEROLOOP_PY_DIR, wid, 25) for wid in range(4)],
+            )
+        self.assertEqual(results, [25, 25, 25, 25])
+
+        verifier = EventJournal(db_path)
+        try:
+            is_valid, total_events, msg = verifier.verify_chain()
+            self.assertTrue(is_valid, msg)
+            self.assertEqual(total_events, 100)
+            self.assertEqual(msg, "VERIFIED")
+        finally:
+            verifier.close()
+
+    def test_sharded_subdirs_and_pluggable_journal_protocol(self):
+        """
+        Verifies 2-level hex subdirectory sharding across init/load/list/prune
+        and confirms EventJournal satisfies the JournalStore runtime Protocol.
+        """
+        j_path = resolve_journal_path(self.test_dir, "proto_check_loop", sharded_subdirs=False)
+        ej = EventJournal(j_path)
+        try:
+            self.assertIsInstance(ej, JournalStore)
+        finally:
+            ej.close()
+
+        loop_id = "sharded_loop_alpha"
+        loop = DurableLoop(
+            loop_id=loop_id,
+            storage_dir=self.test_dir,
+            task_name="sharded_task",
+            sharded_subdirs=True,
+        )
+        expected_digest = hashlib.sha256(loop_id.encode("utf-8")).hexdigest()
+        expected_path = os.path.join(
+            os.path.abspath(self.test_dir),
+            expected_digest[:2],
+            expected_digest[2:4],
+            f"{loop_id}.db",
+        )
+        self.assertEqual(loop.db_path, expected_path)
+        self.assertTrue(os.path.exists(expected_path))
+
+        loop.start()
+        loop.step_start("step_a", {"k": 1})
+        loop.step_complete({"out": 42})
+        loop.close()
+
+        reloaded = DurableLoop.load(loop_id, storage_dir=self.test_dir)
+        self.assertEqual(reloaded.db_path, expected_path)
+        self.assertEqual(reloaded.step_idx, 1)
+        self.assertEqual(reloaded.context.get("out"), 42)
+        receipt = reloaded.complete("finished_sharded")
+        self.assertTrue(receipt.chain_verified)
+
+        listed = list_loops(storage_dir=self.test_dir)
+        self.assertIn(loop_id, [l["loop_id"] for l in listed])
+
+        prune_res = prune_journals(storage_dir=self.test_dir, max_storage_mb=0.00001, retention_days=30)
+        self.assertGreaterEqual(prune_res["pruned_count"], 1)
 
 
 if __name__ == "__main__":

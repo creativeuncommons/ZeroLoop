@@ -21,6 +21,7 @@ import json
 import time
 import uuid
 import shutil
+import random
 import hashlib
 import sqlite3
 import pathlib
@@ -28,9 +29,10 @@ import datetime
 import argparse
 import functools
 import threading
+import contextlib
 from enum import Enum
 from dataclasses import dataclass, field, asdict
-from typing import Dict, Any, List, Optional, Tuple, Callable, Union, Iterator
+from typing import Dict, Any, List, Optional, Tuple, Callable, Union, Iterator, Protocol, runtime_checkable
 
 # -----------------------------------------------------------------------------
 # Global Environment Constants & Defaults
@@ -39,6 +41,7 @@ ENV_STORAGE_DIR = "ZEROLOOP_STORAGE_DIR"
 ENV_MAX_STORAGE_MB = "ZEROLOOP_MAX_STORAGE_MB"
 ENV_RETENTION_DAYS = "ZEROLOOP_RETENTION_DAYS"
 ENV_MIN_DISK_FREE_GB = "ZEROLOOP_MIN_DISK_FREE_GB"
+ENV_SHARD_SUBDIRS = "ZEROLOOP_SHARD_SUBDIRS"
 
 DEFAULT_STORAGE_DIR = os.path.abspath(".zeroloop/journals")
 DEFAULT_MAX_STORAGE_MB = 250.0
@@ -169,12 +172,80 @@ class LoopReceipt:
 
 
 # -----------------------------------------------------------------------------
-# Event Journal (SQLite WAL Event-Sourced Store)
+# Pluggable Journal Storage Protocol & Path Sharding
+# -----------------------------------------------------------------------------
+@runtime_checkable
+class JournalStore(Protocol):
+    """Protocol for pluggable durable loop event journals (SQLite WAL or Postgres)."""
+    def atomic(self): ...
+    def set_meta(self, key: str, value: Any): ...
+    def get_meta(self, key: str, default: Any = None) -> Any: ...
+    def get_latest_event_hash(self) -> Tuple[int, str]: ...
+    def record_event(self, event_type: Union[str, EventType], payload: Dict[str, Any], step_idx: int = 0) -> LoopEvent: ...
+    def get_idempotent_result(self, idempotency_key: str, default: Any = None) -> Any: ...
+    def store_idempotent_result(self, idempotency_key: str, tool_name: str, step_idx: int, inputs: Any, output: Any): ...
+    def save_checkpoint(self, step_idx: int, context: Dict[str, Any], step_name: str = ""): ...
+    def get_latest_checkpoint(self) -> Optional[Tuple[int, Dict[str, Any], str]]: ...
+    def get_events(self, limit: int = 1000) -> List[LoopEvent]: ...
+    def verify_chain(self) -> Tuple[bool, int, str]: ...
+    def close(self): ...
+
+
+def resolve_journal_path(
+    storage_dir: str,
+    loop_id: str,
+    sharded_subdirs: bool = False,
+    create_dirs: bool = True
+) -> str:
+    """
+    Resolves the SQLite journal path for a loop_id.
+    When sharded_subdirs=True, distributes journals across a 2-level hex trie
+    (<storage_dir>/<aa>/<bb>/<loop_id>.db) to eliminate directory inode bottlenecks at 100k+ loops.
+    """
+    s_dir = os.path.abspath(storage_dir)
+    if not sharded_subdirs:
+        if create_dirs:
+            os.makedirs(s_dir, mode=0o700, exist_ok=True)
+        return os.path.join(s_dir, f"{loop_id}.db")
+
+    digest = hashlib.sha256(loop_id.encode("utf-8")).hexdigest()
+    shard_dir = os.path.join(s_dir, digest[:2], digest[2:4])
+    if create_dirs:
+        os.makedirs(shard_dir, mode=0o700, exist_ok=True)
+    return os.path.join(shard_dir, f"{loop_id}.db")
+
+
+def _iter_journal_db_paths(storage_dir: str) -> List[str]:
+    """Discovers flat and 2-level hex-sharded *.db journal paths under storage_dir."""
+    s_dir = os.path.abspath(storage_dir)
+    if not os.path.exists(s_dir):
+        return []
+
+    found: List[str] = []
+
+    def _scan(path: str, depth: int):
+        try:
+            with os.scandir(path) as it:
+                for entry in it:
+                    if entry.is_file() and entry.name.endswith(".db"):
+                        found.append(entry.path)
+                    elif entry.is_dir(follow_symlinks=False) and depth < 2 and len(entry.name) == 2:
+                        _scan(entry.path, depth + 1)
+        except OSError:
+            pass
+
+    _scan(s_dir, 0)
+    return sorted(found, reverse=True)
+
+
+# -----------------------------------------------------------------------------
+# Event Journal (Hardened SQLite WAL Event-Sourced Store)
 # -----------------------------------------------------------------------------
 class EventJournal:
     """
     Atomic SQLite WAL event-sourced journal.
-    Maintains append-only hash-chained events, idempotency table, and step snapshots.
+    Maintains append-only hash-chained events, idempotency table, and step snapshots
+    using BEGIN IMMEDIATE transactions, retry-on-busy backoff, and lock-free read-only snapshots.
     """
     def __init__(self, db_path: str):
         self.db_path = os.path.abspath(db_path)
@@ -183,75 +254,174 @@ class EventJournal:
             fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
             os.close(fd)
         self._lock = threading.RLock()
+        self._read_lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
+        self._read_conn: Optional[sqlite3.Connection] = None
+        self._tx_depth: int = 0
+        self._tx_owner_tid: Optional[int] = None
         self._init_db()
+
+    def _exec_with_busy_retry(self, conn: sqlite3.Connection, sql: str, max_retries: int = 25):
+        for attempt in range(max_retries):
+            try:
+                return conn.execute(sql)
+            except sqlite3.OperationalError as e:
+                msg = str(e).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < max_retries - 1:
+                    delay = min(0.002 * (1.4 ** attempt) + random.uniform(0.0, 0.003), 0.15)
+                    time.sleep(delay)
+                    continue
+                raise
 
     def _get_connection(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            # Enforce SQLite WAL mode and synchronous=NORMAL for crash resilience + fast concurrency
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
-            self._conn.execute("PRAGMA busy_timeout=5000;")
-            self._conn.execute("PRAGMA foreign_keys=ON;")
+            conn = sqlite3.connect(
+                self.db_path,
+                timeout=30.0,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            # Set busy_timeout before WAL switch so concurrent multi-process startup retries cleanly
+            conn.execute("PRAGMA busy_timeout=5000;")
+            self._exec_with_busy_retry(conn, "PRAGMA journal_mode=WAL;")
+            self._exec_with_busy_retry(conn, "PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.execute("PRAGMA cache_size=-64000;")
+            conn.execute("PRAGMA wal_autocheckpoint=1000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            try:
+                conn.execute("PRAGMA mmap_size=268435456;")
+            except sqlite3.Error:
+                pass
+            self._conn = conn
         return self._conn
 
+    def _get_read_connection(self) -> sqlite3.Connection:
+        if self._read_conn is None:
+            db_uri = pathlib.Path(self.db_path).resolve().as_uri() + "?mode=ro"
+            rconn = sqlite3.connect(
+                db_uri,
+                uri=True,
+                timeout=30.0,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+            rconn.row_factory = sqlite3.Row
+            rconn.execute("PRAGMA query_only=ON;")
+            rconn.execute("PRAGMA busy_timeout=5000;")
+            self._read_conn = rconn
+        return self._read_conn
+
+    def _in_current_thread_tx(self) -> bool:
+        return self._tx_depth > 0 and self._tx_owner_tid == threading.get_ident()
+
+    def _begin_immediate_with_retry(self, conn: sqlite3.Connection, max_retries: int = 25):
+        for attempt in range(max_retries):
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                return
+            except sqlite3.OperationalError as e:
+                msg = str(e).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < max_retries - 1:
+                    delay = min(0.002 * (1.4 ** attempt) + random.uniform(0.0, 0.003), 0.15)
+                    time.sleep(delay)
+                    continue
+                raise
+
+    @contextlib.contextmanager
+    def atomic(self):
+        """Re-entrant atomic write transaction using BEGIN IMMEDIATE and exponential backoff."""
+        with self._lock:
+            conn = self._get_connection()
+            is_outer = self._tx_depth == 0
+            if is_outer:
+                self._begin_immediate_with_retry(conn)
+                self._tx_owner_tid = threading.get_ident()
+            self._tx_depth += 1
+            try:
+                yield conn
+            except Exception:
+                self._tx_depth -= 1
+                if is_outer:
+                    self._tx_owner_tid = None
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except sqlite3.Error:
+                        pass
+                raise
+            else:
+                self._tx_depth -= 1
+                if is_outer:
+                    self._tx_owner_tid = None
+                    conn.execute("COMMIT;")
+
     def _init_db(self):
-        conn = self._get_connection()
-        with conn:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    event_uuid TEXT NOT NULL UNIQUE,
-                    timestamp_ns INTEGER NOT NULL,
-                    timestamp_iso TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    step_idx INTEGER NOT NULL DEFAULT 0,
-                    payload_json TEXT NOT NULL,
-                    prev_event_hash TEXT NOT NULL,
-                    event_hash TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_events_step ON events (step_idx);
-                CREATE INDEX IF NOT EXISTS idx_events_type ON events (event_type);
-
-                CREATE TABLE IF NOT EXISTS idempotency_index (
-                    idempotency_key TEXT PRIMARY KEY,
-                    tool_name TEXT NOT NULL,
-                    step_idx INTEGER NOT NULL,
-                    input_hash TEXT NOT NULL,
-                    output_json TEXT NOT NULL,
-                    executed_at_iso TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS step_checkpoints (
-                    step_idx INTEGER PRIMARY KEY,
-                    context_json TEXT NOT NULL,
-                    step_name TEXT,
-                    timestamp_iso TEXT NOT NULL
-                );
-            """)
+        ddl_statements = [
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_uuid TEXT NOT NULL UNIQUE,
+                timestamp_ns INTEGER NOT NULL,
+                timestamp_iso TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                step_idx INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL,
+                prev_event_hash TEXT NOT NULL,
+                event_hash TEXT NOT NULL
+            );
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_events_step ON events (step_idx);",
+            "CREATE INDEX IF NOT EXISTS idx_events_type ON events (event_type);",
+            """
+            CREATE TABLE IF NOT EXISTS idempotency_index (
+                idempotency_key TEXT PRIMARY KEY,
+                tool_name TEXT NOT NULL,
+                step_idx INTEGER NOT NULL,
+                input_hash TEXT NOT NULL,
+                output_json TEXT NOT NULL,
+                executed_at_iso TEXT NOT NULL
+            );
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS step_checkpoints (
+                step_idx INTEGER PRIMARY KEY,
+                context_json TEXT NOT NULL,
+                step_name TEXT,
+                timestamp_iso TEXT NOT NULL
+            );
+            """,
+        ]
+        with self.atomic() as conn:
+            for stmt in ddl_statements:
+                conn.execute(stmt)
 
     def set_meta(self, key: str, value: Any):
-        conn = self._get_connection()
         val_str = json.dumps(value) if not isinstance(value, str) else value
-        with conn:
+        with self.atomic() as conn:
             conn.execute(
                 "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
                 (key, val_str)
             )
 
     def get_meta(self, key: str, default: Any = None) -> Any:
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT value FROM meta WHERE key=?;", (key,))
-        row = cursor.fetchone()
+        if self._in_current_thread_tx():
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT value FROM meta WHERE key=?;", (key,))
+            row = cursor.fetchone()
+        else:
+            with self._read_lock:
+                rconn = self._get_read_connection()
+                cursor = rconn.cursor()
+                cursor.execute("SELECT value FROM meta WHERE key=?;", (key,))
+                row = cursor.fetchone()
         if not row:
             return default
         try:
@@ -260,25 +430,30 @@ class EventJournal:
             return row["value"]
 
     def get_latest_event_hash(self) -> Tuple[int, str]:
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT event_id, event_hash FROM events ORDER BY event_id DESC LIMIT 1;")
-        row = cursor.fetchone()
+        if self._in_current_thread_tx():
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT event_id, event_hash FROM events ORDER BY event_id DESC LIMIT 1;")
+            row = cursor.fetchone()
+        else:
+            with self._read_lock:
+                rconn = self._get_read_connection()
+                cursor = rconn.cursor()
+                cursor.execute("SELECT event_id, event_hash FROM events ORDER BY event_id DESC LIMIT 1;")
+                row = cursor.fetchone()
         if not row:
             return 0, GENESIS_HASH
         return row["event_id"], row["event_hash"]
 
     def record_event(self, event_type: Union[str, EventType], payload: Dict[str, Any], step_idx: int = 0) -> LoopEvent:
-        conn = self._get_connection()
         ev_type = event_type.value if isinstance(event_type, EventType) else str(event_type)
         ev_uuid = f"ev_{uuid.uuid4().hex}"
         now_ns = time.time_ns()
         now_iso = datetime.datetime.fromtimestamp(now_ns / 1_000_000_000.0, datetime.timezone.utc).isoformat()
         payload_str = canonical_json(payload)
 
-        with self._lock:
-            with conn:
-                cursor = conn.cursor()
+        with self.atomic() as conn:
+            cursor = conn.cursor()
             cursor.execute("SELECT event_id, event_hash FROM events ORDER BY event_id DESC LIMIT 1;")
             last_row = cursor.fetchone()
             if last_row:
@@ -289,20 +464,20 @@ class EventJournal:
                 prev_hash = GENESIS_HASH
                 next_id = 1
 
-            # Compute tamper-evident hash
+            # Compute tamper-evident hash bound deterministically to event_id=next_id
             hash_input = f"{prev_hash}:{next_id}:{ev_type}:{step_idx}:{payload_str}:{now_ns}".encode("utf-8")
             event_hash = hashlib.sha256(hash_input).hexdigest()
 
             cursor.execute(
                 """
                 INSERT INTO events (
-                    event_uuid, timestamp_ns, timestamp_iso, event_type,
+                    event_id, event_uuid, timestamp_ns, timestamp_iso, event_type,
                     step_idx, payload_json, prev_event_hash, event_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
-                (ev_uuid, now_ns, now_iso, ev_type, step_idx, payload_str, prev_hash, event_hash)
+                (next_id, ev_uuid, now_ns, now_iso, ev_type, step_idx, payload_str, prev_hash, event_hash)
             )
-            real_id = cursor.lastrowid or next_id
+            real_id = next_id
 
         return LoopEvent(
             event_id=real_id,
@@ -320,25 +495,30 @@ class EventJournal:
 
     def get_idempotent_result(self, idempotency_key: str, default: Any = None) -> Any:
         """Checks if a tool invocation has already succeeded for this key."""
-        with self._lock:
+        if self._in_current_thread_tx():
             conn = self._get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT output_json FROM idempotency_index WHERE idempotency_key=?;", (idempotency_key,))
             row = cursor.fetchone()
-            if not row:
-                return default
-            try:
-                return json.loads(row["output_json"])
-            except Exception:
-                return row["output_json"]
+        else:
+            with self._read_lock:
+                rconn = self._get_read_connection()
+                cursor = rconn.cursor()
+                cursor.execute("SELECT output_json FROM idempotency_index WHERE idempotency_key=?;", (idempotency_key,))
+                row = cursor.fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["output_json"])
+        except Exception:
+            return row["output_json"]
 
     def store_idempotent_result(self, idempotency_key: str, tool_name: str, step_idx: int, inputs: Any, output: Any):
         """Indexes tool output against the cryptographic idempotency token."""
-        conn = self._get_connection()
         input_hash = hashlib.sha256(canonical_json(inputs).encode("utf-8")).hexdigest()
         output_str = canonical_json(output)
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with conn:
+        with self.atomic() as conn:
             conn.execute(
                 """
                 INSERT INTO idempotency_index (
@@ -351,10 +531,9 @@ class EventJournal:
 
     def save_checkpoint(self, step_idx: int, context: Dict[str, Any], step_name: str = ""):
         """Stores deterministic context state at step completion (rolling last 50 checkpoints)."""
-        conn = self._get_connection()
         ctx_str = canonical_json(context)
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with conn:
+        with self.atomic() as conn:
             conn.execute(
                 """
                 INSERT INTO step_checkpoints (step_idx, context_json, step_name, timestamp_iso)
@@ -373,10 +552,17 @@ class EventJournal:
             )
 
     def get_latest_checkpoint(self) -> Optional[Tuple[int, Dict[str, Any], str]]:
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT step_idx, context_json, step_name FROM step_checkpoints ORDER BY step_idx DESC LIMIT 1;")
-        row = cursor.fetchone()
+        if self._in_current_thread_tx():
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT step_idx, context_json, step_name FROM step_checkpoints ORDER BY step_idx DESC LIMIT 1;")
+            row = cursor.fetchone()
+        else:
+            with self._read_lock:
+                rconn = self._get_read_connection()
+                cursor = rconn.cursor()
+                cursor.execute("SELECT step_idx, context_json, step_name FROM step_checkpoints ORDER BY step_idx DESC LIMIT 1;")
+                row = cursor.fetchone()
         if not row:
             return None
         try:
@@ -386,18 +572,33 @@ class EventJournal:
         return row["step_idx"], ctx, row["step_name"] or ""
 
     def get_events(self, limit: int = 1000) -> List[LoopEvent]:
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT event_id, event_uuid, timestamp_ns, timestamp_iso, event_type,
-                   step_idx, payload_json, prev_event_hash, event_hash
-            FROM events ORDER BY event_id ASC LIMIT ?;
-            """,
-            (limit,)
-        )
+        if self._in_current_thread_tx():
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT event_id, event_uuid, timestamp_ns, timestamp_iso, event_type,
+                       step_idx, payload_json, prev_event_hash, event_hash
+                FROM events ORDER BY event_id ASC LIMIT ?;
+                """,
+                (limit,)
+            )
+            rows = cursor.fetchall()
+        else:
+            with self._read_lock:
+                rconn = self._get_read_connection()
+                cursor = rconn.cursor()
+                cursor.execute(
+                    """
+                    SELECT event_id, event_uuid, timestamp_ns, timestamp_iso, event_type,
+                           step_idx, payload_json, prev_event_hash, event_hash
+                    FROM events ORDER BY event_id ASC LIMIT ?;
+                    """,
+                    (limit,)
+                )
+                rows = cursor.fetchall()
         events = []
-        for r in cursor.fetchall():
+        for r in rows:
             try:
                 payload = json.loads(r["payload_json"])
             except Exception:
@@ -420,8 +621,7 @@ class EventJournal:
         Cryptographically validates that every event links to its predecessor
         and that payloads have not been tampered with (streaming, unbounded).
         """
-        with self._lock:
-            conn = self._get_connection()
+        def _verify_on_conn(conn: sqlite3.Connection) -> Tuple[bool, int, str]:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT event_id, timestamp_ns, event_type, step_idx, payload_json, prev_event_hash, event_hash "
@@ -444,15 +644,32 @@ class EventJournal:
                 return True, 0, "EMPTY_JOURNAL"
             return True, count, "VERIFIED"
 
+        if self._in_current_thread_tx():
+            return _verify_on_conn(self._get_connection())
+        with self._read_lock:
+            return _verify_on_conn(self._get_read_connection())
+
     def close(self):
-        if self._conn:
-            try:
-                self._conn.commit()
-                self._conn.close()
-            except Exception:
-                pass
-            finally:
-                self._conn = None
+        with self._read_lock:
+            if self._read_conn is not None:
+                try:
+                    self._read_conn.close()
+                except Exception:
+                    pass
+                finally:
+                    self._read_conn = None
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    if self._tx_depth > 0:
+                        self._conn.execute("COMMIT;")
+                        self._tx_depth = 0
+                        self._tx_owner_tid = None
+                    self._conn.close()
+                except Exception:
+                    pass
+                finally:
+                    self._conn = None
 
 
 # -----------------------------------------------------------------------------
@@ -516,10 +733,7 @@ def prune_journals(
     journal_entries = []
     total_size_bytes = 0
 
-    for fname in os.listdir(s_dir):
-        if not fname.endswith(".db"):
-            continue
-        db_path = os.path.join(s_dir, fname)
+    for db_path in _iter_journal_db_paths(s_dir):
         st = os.stat(db_path)
         wal_path = db_path + "-wal"
         shm_path = db_path + "-shm"
@@ -632,6 +846,8 @@ class DurableLoop:
         max_storage_mb: Optional[float] = None,
         retention_days: Optional[int] = None,
         min_disk_free_gb: Optional[float] = None,
+        sharded_subdirs: Optional[bool] = None,
+        journal: Optional[JournalStore] = None,
     ):
         self.loop_id = loop_id or f"loop_{uuid.uuid4().hex[:8]}"
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.loop_id):
@@ -641,9 +857,20 @@ class DurableLoop:
             storage_dir, max_storage_mb, retention_days, min_disk_free_gb
         )
         os.makedirs(self.storage_dir, mode=0o700, exist_ok=True)
-        self.db_path = os.path.join(self.storage_dir, f"{self.loop_id}.db")
+        sharded = (
+            sharded_subdirs
+            if sharded_subdirs is not None
+            else (os.getenv(ENV_SHARD_SUBDIRS, "").lower() in ("1", "true", "yes"))
+        )
+        self.sharded_subdirs = sharded
 
-        self.journal = EventJournal(self.db_path)
+        if journal is not None:
+            self.journal: JournalStore = journal
+            self.db_path = getattr(journal, "db_path", "")
+        else:
+            self.db_path = resolve_journal_path(self.storage_dir, self.loop_id, sharded_subdirs=sharded)
+            self.journal = EventJournal(self.db_path)
+
         self.context: Dict[str, Any] = initial_context.copy() if initial_context else {}
         self.step_idx: int = 0
         self.state: LoopState = LoopState.PENDING
@@ -657,6 +884,10 @@ class DurableLoop:
         self._active_step_running: bool = False
 
         self._rehydrate_or_init()
+
+    def _atomic_ctx(self):
+        atomic_fn = getattr(self.journal, "atomic", None)
+        return atomic_fn() if callable(atomic_fn) else contextlib.nullcontext()
 
     def _rehydrate_or_init(self):
         """Loads state from existing journal in sub-5ms or initializes fresh session."""
@@ -680,59 +911,75 @@ class DurableLoop:
                 ckpt_idx, ckpt_ctx, ckpt_name = checkpoint
                 self.context.update(ckpt_ctx)
 
-            # If recovering from an interrupted RUNNING process, tally crash recovery
+            # If recovering from an interrupted RUNNING process, tally crash recovery atomically
             if self.state == LoopState.RUNNING:
                 self.crash_recoveries += 1
-                self.journal.set_meta("crash_recoveries", self.crash_recoveries)
-                self.journal.record_event(
-                    EventType.STATE_TRANSITION,
-                    {
-                        "action": "CRASH_RECOVERY",
-                        "resumed_at_step": self.step_idx,
-                        "rehydration_ms": round((time.perf_counter() - t0) * 1000, 3)
-                    },
-                    step_idx=self.step_idx
-                )
+                with self._atomic_ctx():
+                    self.journal.set_meta("crash_recoveries", self.crash_recoveries)
+                    self.journal.record_event(
+                        EventType.STATE_TRANSITION,
+                        {
+                            "action": "CRASH_RECOVERY",
+                            "resumed_at_step": self.step_idx,
+                            "rehydration_ms": round((time.perf_counter() - t0) * 1000, 3)
+                        },
+                        step_idx=self.step_idx
+                    )
         else:
-            # Fresh Initialization
+            # Fresh Initialization committed in a single atomic transaction
             self.state = LoopState.PENDING
-            self.journal.set_meta("loop_id", self.loop_id)
-            self.journal.set_meta("task_name", self.task_name)
-            self.journal.set_meta("state", self.state.value)
-            self.journal.set_meta("current_step_idx", self.step_idx)
-            self.journal.set_meta("total_cost_usd", self.total_cost_usd)
-            self.journal.set_meta("duplicate_tool_calls_prevented", 0)
-            self.journal.set_meta("crash_recoveries", 0)
-            self.journal.set_meta("active_duration_s", 0.0)
-            self.journal.set_meta("paused_duration_s", 0.0)
-            self.journal.set_meta("created_at_ts", self.created_at_ts)
+            with self._atomic_ctx():
+                self.journal.set_meta("loop_id", self.loop_id)
+                self.journal.set_meta("task_name", self.task_name)
+                self.journal.set_meta("state", self.state.value)
+                self.journal.set_meta("current_step_idx", self.step_idx)
+                self.journal.set_meta("total_cost_usd", self.total_cost_usd)
+                self.journal.set_meta("duplicate_tool_calls_prevented", 0)
+                self.journal.set_meta("crash_recoveries", 0)
+                self.journal.set_meta("active_duration_s", 0.0)
+                self.journal.set_meta("paused_duration_s", 0.0)
+                self.journal.set_meta("created_at_ts", self.created_at_ts)
 
-            self.journal.record_event(
-                EventType.LOOP_INIT,
-                {"loop_id": self.loop_id, "task_name": self.task_name, "initial_context": self.context},
-                step_idx=0
-            )
+                self.journal.record_event(
+                    EventType.LOOP_INIT,
+                    {"loop_id": self.loop_id, "task_name": self.task_name, "initial_context": self.context},
+                    step_idx=0
+                )
 
     @classmethod
-    def load(cls, loop_id: str, storage_dir: Optional[str] = None) -> "DurableLoop":
-        """Loads an existing loop by loop_id."""
+    def load(
+        cls,
+        loop_id: str,
+        storage_dir: Optional[str] = None,
+        journal: Optional[JournalStore] = None,
+    ) -> "DurableLoop":
+        """Loads an existing loop by loop_id (supports flat and 2-level hex-sharded journals or custom store)."""
+        if journal is not None:
+            return cls(loop_id=loop_id, storage_dir=storage_dir, journal=journal)
+
         s_dir, _, _, _ = get_storage_config(storage_dir)
-        db_path = os.path.join(s_dir, f"{loop_id}.db")
-        if not os.path.exists(db_path):
-            raise FileNotFoundError(f"ZeroLoop journal not found for loop_id '{loop_id}' at {db_path}")
-        return cls(loop_id=loop_id, storage_dir=s_dir)
+        flat_path = resolve_journal_path(s_dir, loop_id, sharded_subdirs=False, create_dirs=False)
+        if os.path.exists(flat_path):
+            return cls(loop_id=loop_id, storage_dir=s_dir, sharded_subdirs=False)
+
+        sharded_path = resolve_journal_path(s_dir, loop_id, sharded_subdirs=True, create_dirs=False)
+        if os.path.exists(sharded_path):
+            return cls(loop_id=loop_id, storage_dir=s_dir, sharded_subdirs=True)
+
+        raise FileNotFoundError(f"ZeroLoop journal not found for loop_id '{loop_id}' at {flat_path}")
 
     def transition_to(self, new_state: LoopState, reason: str = ""):
         """Transitions state machine with atomic event record."""
         old_state = self.state
         self.state = new_state
-        self.journal.set_meta("state", new_state.value)
-        self.journal.set_meta("updated_at_ts", time.time())
-        self.journal.record_event(
-            EventType.STATE_TRANSITION,
-            {"from_state": old_state.value, "to_state": new_state.value, "reason": reason},
-            step_idx=self.step_idx
-        )
+        with self._atomic_ctx():
+            self.journal.set_meta("state", new_state.value)
+            self.journal.set_meta("updated_at_ts", time.time())
+            self.journal.record_event(
+                EventType.STATE_TRANSITION,
+                {"from_state": old_state.value, "to_state": new_state.value, "reason": reason},
+                step_idx=self.step_idx
+            )
 
     # -------------------------------------------------------------------------
     # Execution & Stepping
@@ -758,28 +1005,29 @@ class DurableLoop:
         self.step_idx += 1
         self._current_step_name = step_name or f"step_{self.step_idx}"
         self._active_step_running = True
-        self.journal.set_meta("current_step_idx", self.step_idx)
-
-        self.journal.record_event(
-            EventType.STEP_START,
-            {"step_name": self._current_step_name, "inputs": inputs or {}},
-            step_idx=self.step_idx
-        )
+        with self._atomic_ctx():
+            self.journal.set_meta("current_step_idx", self.step_idx)
+            self.journal.record_event(
+                EventType.STEP_START,
+                {"step_name": self._current_step_name, "inputs": inputs or {}},
+                step_idx=self.step_idx
+            )
         return self.step_idx
 
     def step_complete(self, outputs: Optional[Dict[str, Any]] = None, cost_usd: float = 0.0):
         """Commits STEP_COMPLETE and creates a deterministic checkpoint."""
         if outputs:
             self.context.update(outputs)
-        if cost_usd > 0.0:
-            self.record_cost(cost_usd)
+        with self._atomic_ctx():
+            if cost_usd > 0.0:
+                self.record_cost(cost_usd)
 
-        self.journal.save_checkpoint(self.step_idx, self.context, step_name=self._current_step_name)
-        self.journal.record_event(
-            EventType.STEP_COMPLETE,
-            {"step_name": self._current_step_name, "outputs": outputs or {}, "cost_usd": cost_usd},
-            step_idx=self.step_idx
-        )
+            self.journal.save_checkpoint(self.step_idx, self.context, step_name=self._current_step_name)
+            self.journal.record_event(
+                EventType.STEP_COMPLETE,
+                {"step_name": self._current_step_name, "outputs": outputs or {}, "cost_usd": cost_usd},
+                step_idx=self.step_idx
+            )
         self._active_step_running = False
 
     # -------------------------------------------------------------------------
@@ -796,12 +1044,13 @@ class DurableLoop:
     def record_cost(self, cost_usd: float, model: str = "", route_info: Optional[Dict[str, Any]] = None):
         """Accumulates routed LLM inference cost in journal."""
         self.total_cost_usd += cost_usd
-        self.journal.set_meta("total_cost_usd", self.total_cost_usd)
-        self.journal.record_event(
-            EventType.COST_RECORDED,
-            {"cost_usd": cost_usd, "total_cost_usd": self.total_cost_usd, "model": model, "route_info": route_info or {}},
-            step_idx=self.step_idx
-        )
+        with self._atomic_ctx():
+            self.journal.set_meta("total_cost_usd", self.total_cost_usd)
+            self.journal.record_event(
+                EventType.COST_RECORDED,
+                {"cost_usd": cost_usd, "total_cost_usd": self.total_cost_usd, "model": model, "route_info": route_info or {}},
+                step_idx=self.step_idx
+            )
 
     def execute_tool(
         self,
@@ -823,17 +1072,18 @@ class DurableLoop:
         cached_output = self.journal.get_idempotent_result(idempotency_key, default=EventJournal._IDEMPOTENCY_MISS)
         if cached_output is not EventJournal._IDEMPOTENCY_MISS:
             self.duplicate_tool_calls_prevented += 1
-            self.journal.set_meta("duplicate_tool_calls_prevented", self.duplicate_tool_calls_prevented)
-            self.journal.record_event(
-                EventType.TOOL_CALL_RESULT,
-                {
-                    "tool_name": tool_name,
-                    "idempotency_key": idempotency_key,
-                    "cached": True,
-                    "output": cached_output
-                },
-                step_idx=self.step_idx
-            )
+            with self._atomic_ctx():
+                self.journal.set_meta("duplicate_tool_calls_prevented", self.duplicate_tool_calls_prevented)
+                self.journal.record_event(
+                    EventType.TOOL_CALL_RESULT,
+                    {
+                        "tool_name": tool_name,
+                        "idempotency_key": idempotency_key,
+                        "cached": True,
+                        "output": cached_output
+                    },
+                    step_idx=self.step_idx
+                )
             return cached_output
 
         # 2. Record Pre-Invocation Event
@@ -873,19 +1123,20 @@ class DurableLoop:
             )
             raise e
 
-        # 4. Store in Idempotency Index & Record Post-Invocation Event
-        self.journal.store_idempotent_result(idempotency_key, tool_name, self.step_idx, sanitized_inputs, output)
-        self.journal.record_event(
-            EventType.TOOL_CALL_RESULT,
-            {
-                "call_id": call_id,
-                "tool_name": tool_name,
-                "idempotency_key": idempotency_key,
-                "cached": False,
-                "output": output
-            },
-            step_idx=self.step_idx
-        )
+        # 4. Store in Idempotency Index & Record Post-Invocation Event atomically
+        with self._atomic_ctx():
+            self.journal.store_idempotent_result(idempotency_key, tool_name, self.step_idx, sanitized_inputs, output)
+            self.journal.record_event(
+                EventType.TOOL_CALL_RESULT,
+                {
+                    "call_id": call_id,
+                    "tool_name": tool_name,
+                    "idempotency_key": idempotency_key,
+                    "cached": False,
+                    "output": output
+                },
+                step_idx=self.step_idx
+            )
         return output
 
     # -------------------------------------------------------------------------
@@ -897,19 +1148,20 @@ class DurableLoop:
         Closes DB connections and exits cleanly with ZERO memory or threads holding.
         """
         now_ts = time.time()
-        self.transition_to(LoopState.PAUSED, reason=reason)
-        self.journal.set_meta("pause_reason", reason)
-        self.journal.set_meta("paused_at_ts", now_ts)
+        with self._atomic_ctx():
+            self.transition_to(LoopState.PAUSED, reason=reason)
+            self.journal.set_meta("pause_reason", reason)
+            self.journal.set_meta("paused_at_ts", now_ts)
 
-        if checkpoint:
-            self.context.update(checkpoint)
-            self.journal.save_checkpoint(self.step_idx, self.context, step_name=self._current_step_name)
+            if checkpoint:
+                self.context.update(checkpoint)
+                self.journal.save_checkpoint(self.step_idx, self.context, step_name=self._current_step_name)
 
-        self.journal.record_event(
-            EventType.PAUSE_REQUESTED,
-            {"reason": reason, "step_idx": self.step_idx, "checkpoint": checkpoint or {}},
-            step_idx=self.step_idx
-        )
+            self.journal.record_event(
+                EventType.PAUSE_REQUESTED,
+                {"reason": reason, "step_idx": self.step_idx, "checkpoint": checkpoint or {}},
+                step_idx=self.step_idx
+            )
         self.journal.close()
         raise LoopPausedException(loop_id=self.loop_id, reason=reason, checkpoint=checkpoint)
 
@@ -926,22 +1178,24 @@ class DurableLoop:
         paused_at_ts = float(self.journal.get_meta("paused_at_ts", now_ts))
         pause_duration = max(0.0, now_ts - paused_at_ts)
         self.paused_duration_s += pause_duration
-        self.journal.set_meta("paused_duration_s", self.paused_duration_s)
 
-        if approval_payload:
-            self.context.update(approval_payload)
-            self.journal.save_checkpoint(self.step_idx, self.context, step_name="resume_approval")
+        with self._atomic_ctx():
+            self.journal.set_meta("paused_duration_s", self.paused_duration_s)
 
-        self.journal.record_event(
-            EventType.RESUME_ACK,
-            {
-                "step_idx": self.step_idx,
-                "approval_payload": approval_payload or {},
-                "paused_duration_s": round(pause_duration, 2)
-            },
-            step_idx=self.step_idx
-        )
-        self.transition_to(LoopState.RUNNING, reason="resumed_with_approval")
+            if approval_payload:
+                self.context.update(approval_payload)
+                self.journal.save_checkpoint(self.step_idx, self.context, step_name="resume_approval")
+
+            self.journal.record_event(
+                EventType.RESUME_ACK,
+                {
+                    "step_idx": self.step_idx,
+                    "approval_payload": approval_payload or {},
+                    "paused_duration_s": round(pause_duration, 2)
+                },
+                step_idx=self.step_idx
+            )
+            self.transition_to(LoopState.RUNNING, reason="resumed_with_approval")
         return self.context
 
     # -------------------------------------------------------------------------
@@ -949,19 +1203,19 @@ class DurableLoop:
     # -------------------------------------------------------------------------
     def complete(self, final_output: Optional[Any] = None) -> LoopReceipt:
         """Marks loop completed, verifies cryptographic integrity, and generates value receipt."""
-        self.transition_to(LoopState.COMPLETED, reason="loop_completed")
-        self.journal.set_meta("final_output", final_output)
-        
         now_ts = time.time()
         total_wall_time = max(0.01, now_ts - self.created_at_ts)
         self.active_duration_s = max(0.01, total_wall_time - self.paused_duration_s)
-        self.journal.set_meta("active_duration_s", self.active_duration_s)
 
-        self.journal.record_event(
-            EventType.LOOP_COMPLETE,
-            {"final_output": final_output, "total_steps": self.step_idx, "total_cost_usd": self.total_cost_usd},
-            step_idx=self.step_idx
-        )
+        with self._atomic_ctx():
+            self.transition_to(LoopState.COMPLETED, reason="loop_completed")
+            self.journal.set_meta("final_output", final_output)
+            self.journal.set_meta("active_duration_s", self.active_duration_s)
+            self.journal.record_event(
+                EventType.LOOP_COMPLETE,
+                {"final_output": final_output, "total_steps": self.step_idx, "total_cost_usd": self.total_cost_usd},
+                step_idx=self.step_idx
+            )
 
         # Cryptographic chain audit
         is_valid, total_events, msg = self.journal.verify_chain()
@@ -980,6 +1234,9 @@ class DurableLoop:
             final_output=final_output
         )
 
+        # Release database lock on completion before auto-pruning (important on Windows)
+        self.journal.close()
+
         # Run background auto-prune check (throttled to at most once per 30s per storage_dir)
         now_ts = time.time()
         last_sweep = _LAST_PRUNE_SWEEP.get(self.storage_dir, 0.0)
@@ -995,9 +1252,6 @@ class DurableLoop:
             except Exception:
                 pass
 
-        # Release database lock on completion
-        self.journal.close()
-
         return receipt
 
     def close(self):
@@ -1008,13 +1262,14 @@ class DurableLoop:
     def fail(self, error: Union[str, Exception]):
         """Marks loop failed with diagnostic traceback summary."""
         err_msg = str(error)
-        self.transition_to(LoopState.FAILED, reason=err_msg)
-        self.journal.set_meta("error_message", err_msg)
-        self.journal.record_event(
-            EventType.LOOP_FAIL,
-            {"error": err_msg, "step_idx": self.step_idx},
-            step_idx=self.step_idx
-        )
+        with self._atomic_ctx():
+            self.transition_to(LoopState.FAILED, reason=err_msg)
+            self.journal.set_meta("error_message", err_msg)
+            self.journal.record_event(
+                EventType.LOOP_FAIL,
+                {"error": err_msg, "step_idx": self.step_idx},
+                step_idx=self.step_idx
+            )
 
 
 # -----------------------------------------------------------------------------
@@ -1052,28 +1307,44 @@ def durable_loop(
 # -----------------------------------------------------------------------------
 # Ergonomic CLI Operations & Formatting
 # -----------------------------------------------------------------------------
+def _parse_meta_json(raw_val: Optional[str], default: Any = None) -> Any:
+    if raw_val is None:
+        return default
+    try:
+        return json.loads(raw_val)
+    except Exception:
+        return raw_val
+
+
 def list_loops(storage_dir: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Discovers and parses metadata for all active, paused, completed, and failed loops."""
+    """Discovers and parses metadata read-only for all active, paused, completed, and failed loops."""
     s_dir, _, _, _ = get_storage_config(storage_dir)
     if not os.path.exists(s_dir):
         return []
 
     results = []
-    for fname in sorted(os.listdir(s_dir), reverse=True):
-        if not fname.endswith(".db"):
-            continue
-        db_path = os.path.join(s_dir, fname)
+    for db_path in _iter_journal_db_paths(s_dir):
+        fname = os.path.basename(db_path)
+        temp_conn = None
         try:
-            journal = EventJournal(db_path)
-            loop_id = journal.get_meta("loop_id", fname[:-3])
-            state = journal.get_meta("state", LoopState.PENDING.value)
-            task_name = journal.get_meta("task_name", "unnamed")
-            steps = journal.get_meta("current_step_idx", 0)
-            cost = journal.get_meta("total_cost_usd", 0.0)
-            active_s = journal.get_meta("active_duration_s", 0.0)
-            created_ts = journal.get_meta("created_at_ts", 0.0)
-            created_iso = datetime.datetime.fromtimestamp(created_ts, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if created_ts else "N/A"
-            pause_reason = journal.get_meta("pause_reason", "")
+            db_uri = pathlib.Path(db_path).resolve().as_uri() + "?mode=ro"
+            temp_conn = sqlite3.connect(db_uri, uri=True, timeout=2.0)
+            temp_conn.execute("PRAGMA query_only=ON;")
+            cursor = temp_conn.cursor()
+            cursor.execute("SELECT key, value FROM meta;")
+            raw_meta = dict(cursor.fetchall())
+            if not raw_meta:
+                continue
+
+            loop_id = _parse_meta_json(raw_meta.get("loop_id"), fname[:-3])
+            state = _parse_meta_json(raw_meta.get("state"), LoopState.PENDING.value)
+            task_name = _parse_meta_json(raw_meta.get("task_name"), "unnamed")
+            steps = _parse_meta_json(raw_meta.get("current_step_idx"), 0)
+            cost = _parse_meta_json(raw_meta.get("total_cost_usd"), 0.0)
+            active_s = _parse_meta_json(raw_meta.get("active_duration_s"), 0.0)
+            created_ts = _parse_meta_json(raw_meta.get("created_at_ts"), 0.0)
+            created_iso = datetime.datetime.fromtimestamp(float(created_ts), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if created_ts else "N/A"
+            pause_reason = _parse_meta_json(raw_meta.get("pause_reason"), "")
             results.append({
                 "loop_id": loop_id,
                 "state": state,
@@ -1084,9 +1355,14 @@ def list_loops(storage_dir: Optional[str] = None) -> List[Dict[str, Any]]:
                 "created_iso": created_iso,
                 "pause_reason": pause_reason
             })
-            journal.close()
         except Exception:
             pass
+        finally:
+            if temp_conn is not None:
+                try:
+                    temp_conn.close()
+                except Exception:
+                    pass
 
     return results
 
