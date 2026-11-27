@@ -1,7 +1,10 @@
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::process;
 use serde_json::{json, Value};
-use zeroloop::journal::EventJournal;
+use zeroloop::journal::{canonical_json, decode_meta_value, EventJournal};
 use zeroloop::pruning::{prune_journals, StorageConfig};
+use zeroloop::state::LoopState;
 use zeroloop::DurableLoop;
 
 fn print_help() {
@@ -12,21 +15,21 @@ fn print_help() {
          FLAGS:\n    \
              -l, --list            List all active, paused, and completed loops\n    \
              -p, --prune           Trigger FIFO storage pruning against configured MB ceilings\n        \
-                 --print-config    Print Claude Desktop / ZeroMCP configuration JSON\n    \
+                 --print-config    Print pure JSON MCP client configuration\n        \
+                 --serve-mcp       Start JSON-RPC 2.0 stdio MCP server\n    \
              -h, --help            Print help information\n\n\
          OPTIONS:\n    \
-             -i, --inspect <ID>    Inspect a loop's execution graph and event ledger\n    \
-             -v, --verify <ID>     Cryptographically audit event journal integrity\n    \
-             -r, --resume <ID>     Resume an interrupted or paused loop\n        \
-                 --approval <JSON> JSON approval payload for resuming a paused loop\n        \
+             -i, --inspect <ID>    Read-only inspection of a loop DAG and events\n    \
+             -v, --verify <ID>     Read-only cryptographic audit of event journal integrity\n    \
+             -r, --resume <ID>     Resume a PAUSED loop\n        \
+                 --approval <JSON> JSON object approval payload for resuming a PAUSED loop\n        \
                  --storage-dir <DIR> Custom journal storage directory"
     );
 }
 
-fn list_loops(storage_dir: &std::path::Path) -> std::io::Result<()> {
+fn list_loops(storage_dir: &std::path::Path) -> std::io::Result<Vec<(String, String, String, String, f64, f64, String)>> {
     if !storage_dir.exists() {
-        println!("📂 No ZeroLoop sessions found in {:?}", storage_dir);
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut entries = Vec::new();
@@ -37,7 +40,7 @@ fn list_loops(storage_dir: &std::path::Path) -> std::io::Result<()> {
             continue;
         }
 
-        if let Ok(journal) = EventJournal::open(&path) {
+        if let Ok(journal) = EventJournal::open_read_only(&path) {
             let loop_id = journal
                 .get_meta("loop_id")
                 .ok()
@@ -74,14 +77,20 @@ fn list_loops(storage_dir: &std::path::Path) -> std::io::Result<()> {
                 .get_meta("pause_reason")
                 .ok()
                 .flatten()
+                .map(|s| decode_meta_value(&s))
                 .unwrap_or_default();
 
             entries.push((loop_id, state, task_name, steps, cost, active_s, pause_reason));
         }
     }
 
+    Ok(entries)
+}
+
+fn print_list(storage_dir: &std::path::Path) -> std::io::Result<()> {
+    let entries = list_loops(storage_dir)?;
     if entries.is_empty() {
-        println!("📂 No ZeroLoop sessions found in journal storage.");
+        println!("📂 No ZeroLoop sessions found in journal storage ({:?}).", storage_dir);
         return Ok(());
     }
 
@@ -119,38 +128,43 @@ fn list_loops(storage_dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn inspect_loop(loop_id: &str, storage_dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    let loop_inst = DurableLoop::load(loop_id, Some(storage_dir))?;
-    let events = loop_inst.journal.get_events(1000)?;
+    let loop_inst = DurableLoop::load_read_only(loop_id, Some(storage_dir))?;
+    let events = loop_inst.journal.get_events(None)?;
     let (is_valid, total_events, status_msg) = loop_inst.journal.verify_chain()?;
 
     println!("\n🔍 ZeroLoop Inspection Graph: [{}]", loop_inst.loop_id);
     println!("{}", "=".repeat(80));
-    println!("• Task Name:      {}", loop_inst.task_name);
-    println!("• State:          {}", loop_inst.state.as_str());
-    println!("• Total Steps:    {}", loop_inst.step_idx);
+    println!("• Task Name:       {}", loop_inst.task_name);
+    println!("• State:           {}", loop_inst.state.as_str());
+    println!("• Total Steps:     {} ({} completed)", loop_inst.step_idx, loop_inst.completed_steps);
     println!(
-        "• Duplicates Sunk:{} duplicate calls prevented via Idempotency Gate",
+        "• Duplicates Sunk: {} duplicate calls prevented via Idempotency Gate",
         loop_inst.duplicate_tool_calls_prevented
     );
     println!("• Crash Recoveries:{}", loop_inst.crash_recoveries);
-    println!("• Total Cost:     ${:.4}", loop_inst.total_cost_usd);
+    println!("• Total Cost:      ${:.4}", loop_inst.total_cost_usd);
     println!(
-        "• Journal Chain:  {} ({} events)",
-        if is_valid { "✅ VERIFIED" } else { "❌ FAILED" },
+        "• Journal Chain:   {} ({} events)",
+        if is_valid { format!("✅ {}", status_msg) } else { format!("❌ {}", status_msg) },
         total_events
     );
     println!("{}", "-".repeat(80));
     println!("🌲 Execution Event Ledger (Chronological DAG):");
 
     for ev in events {
-        let ts = if ev.timestamp_iso.len() >= 19 {
-            &ev.timestamp_iso[11..19]
-        } else {
-            &ev.timestamp_iso
-        };
-        let p_str = serde_json::to_string(&ev.payload).unwrap_or_default();
-        let p_trunc = if p_str.len() > 60 {
-            format!("{}...", &p_str[..60])
+        let ts: String = ev
+            .timestamp_iso
+            .split('T')
+            .nth(1)
+            .unwrap_or(&ev.timestamp_iso)
+            .chars()
+            .take(8)
+            .collect();
+        let p_str = canonical_json(&ev.payload);
+        let char_count = p_str.chars().count();
+        let p_trunc = if char_count > 60 {
+            let prefix: String = p_str.chars().take(60).collect();
+            format!("{}...", prefix)
         } else {
             p_str
         };
@@ -163,21 +177,148 @@ fn inspect_loop(loop_id: &str, storage_dir: &std::path::Path) -> Result<(), Box<
     Ok(())
 }
 
-fn print_claude_desktop_config() {
+fn print_claude_desktop_config(storage_dir: &std::path::Path) {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "zeroloop".to_string());
+    let s_dir = storage_dir.to_string_lossy().to_string();
+    let cfg = StorageConfig {
+        storage_dir: storage_dir.to_path_buf(),
+        ..StorageConfig::default()
+    };
     let config = json!({
         "mcpServers": {
             "zeroloop": {
-                "command": "zeroloop",
-                "args": ["--serve-mcp"],
+                "command": exe,
+                "args": ["--serve-mcp", "--storage-dir", s_dir],
                 "env": {
-                    "ZEROLOOP_STORAGE_DIR": ".zeroloop/journals",
-                    "ZEROLOOP_MAX_STORAGE_MB": "250.0"
+                    "ZEROLOOP_STORAGE_DIR": cfg.storage_dir.to_string_lossy().to_string(),
+                    "ZEROLOOP_MAX_STORAGE_MB": cfg.max_storage_mb.to_string(),
+                    "ZEROLOOP_RETENTION_DAYS": cfg.retention_days.to_string(),
+                    "ZEROLOOP_MIN_DISK_FREE_GB": cfg.min_disk_free_gb.to_string()
                 }
             }
         }
     });
-    println!("📋 Claude Desktop / ZeroMCP Configuration Snippet (Rust Native):");
     println!("{}", serde_json::to_string_pretty(&config).unwrap());
+}
+
+fn serve_mcp_stdio(storage_dir: &std::path::Path) {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let tools = json!([
+        {
+            "name": "zeroloop_list",
+            "description": "List ZeroLoop durable journals in storage_dir.",
+            "inputSchema": {"type": "object", "properties": {"storage_dir": {"type": "string"}}}
+        },
+        {
+            "name": "zeroloop_inspect",
+            "description": "Read-only summary of a ZeroLoop journal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"loop_id": {"type": "string"}, "storage_dir": {"type": "string"}},
+                "required": ["loop_id"]
+            }
+        },
+        {
+            "name": "zeroloop_verify",
+            "description": "Read-only cryptographic chain audit of a ZeroLoop journal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"loop_id": {"type": "string"}, "storage_dir": {"type": "string"}},
+                "required": ["loop_id"]
+            }
+        },
+        {
+            "name": "zeroloop_prune",
+            "description": "Prune COMPLETED/FAILED journals under configured ceilings.",
+            "inputSchema": {"type": "object", "properties": {"storage_dir": {"type": "string"}}}
+        }
+    ]);
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let req_id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if method == "notifications/initialized" {
+            continue;
+        }
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let resp_val = match method {
+            "initialize" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "zeroloop-rs", "version": "0.1.0"}
+                }
+            })),
+            "ping" => req_id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": {}})),
+            "tools/list" => req_id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}})),
+            "tools/call" => req_id.map(|id| {
+                let tname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let targs = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let eff_dir = targs
+                    .get("storage_dir")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| storage_dir.to_path_buf());
+                match tname {
+                    "zeroloop_list" => {
+                        let items: Vec<Value> = list_loops(&eff_dir)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(lid, st, task, steps, cost, act, _)| {
+                                json!({"loop_id": lid, "state": st, "task_name": task, "steps": steps, "cost_usd": cost, "active_s": act})
+                            })
+                            .collect();
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": json!({"loops": items}).to_string()}]}})
+                    }
+                    "zeroloop_inspect" | "zeroloop_verify" => {
+                        let lid = targs.get("loop_id").and_then(|v| v.as_str()).unwrap_or("");
+                        match DurableLoop::load_read_only(lid, Some(&eff_dir)) {
+                            Ok(lp) => match lp.journal.verify_chain() {
+                                Ok((valid, count, msg)) => {
+                                    let payload = json!({"loop_id": lp.loop_id, "state": lp.state.as_str(), "valid": valid, "count": count, "message": msg});
+                                    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": payload.to_string()}]}})
+                                }
+                                Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": e.to_string()}}),
+                            },
+                            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": e.to_string()}}),
+                        }
+                    }
+                    "zeroloop_prune" => {
+                        let cfg = StorageConfig { storage_dir: eff_dir, ..StorageConfig::default() };
+                        match prune_journals(&cfg) {
+                            Ok(rep) => json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": serde_json::to_string(&rep).unwrap_or_default()}]}}),
+                            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": e.to_string()}}),
+                        }
+                    }
+                    _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Unknown tool {}", tname)}}),
+                }
+            }),
+            _ => req_id.map(|id| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Method not found: {}", method)}})),
+        };
+
+        if let Some(v) = resp_val {
+            let _ = writeln!(stdout, "{}", v);
+            let _ = stdout.flush();
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -208,82 +349,134 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--print-config" => {
                 action = Some("print-config".to_string());
             }
-            "-i" | "--inspect" => {
-                action = Some("inspect".to_string());
-                if i + 1 < args.len() {
-                    target_id = Some(args[i + 1].clone());
-                    i += 1;
-                }
+            "--serve-mcp" => {
+                action = Some("serve-mcp".to_string());
             }
-            "-v" | "--verify" => {
-                action = Some("verify".to_string());
-                if i + 1 < args.len() {
-                    target_id = Some(args[i + 1].clone());
-                    i += 1;
+            "-i" | "--inspect" | "-v" | "--verify" | "-r" | "--resume" => {
+                let flag = args[i].as_str();
+                if i + 1 >= args.len() || args[i + 1].starts_with('-') {
+                    eprintln!("Error: {} requires a loop ID argument.", flag);
+                    process::exit(2);
                 }
-            }
-            "-r" | "--resume" => {
-                action = Some("resume".to_string());
-                if i + 1 < args.len() {
-                    target_id = Some(args[i + 1].clone());
-                    i += 1;
-                }
+                i += 1;
+                target_id = Some(args[i].clone());
+                action = Some(match flag {
+                    "-i" | "--inspect" => "inspect",
+                    "-v" | "--verify" => "verify",
+                    _ => "resume",
+                }.to_string());
             }
             "--approval" => {
-                if i + 1 < args.len() {
-                    approval_json = Some(args[i + 1].clone());
-                    i += 1;
+                if i + 1 >= args.len() {
+                    eprintln!("Error: --approval requires a JSON object string.");
+                    process::exit(2);
                 }
+                i += 1;
+                approval_json = Some(args[i].clone());
             }
             "--storage-dir" => {
-                if i + 1 < args.len() {
-                    storage_dir = PathBuf::from(&args[i + 1]);
-                    i += 1;
+                if i + 1 >= args.len() {
+                    eprintln!("Error: --storage-dir requires a directory path.");
+                    process::exit(2);
                 }
+                i += 1;
+                storage_dir = PathBuf::from(&args[i]);
             }
-            _ => {}
+            unknown => {
+                eprintln!("Unknown argument: {}", unknown);
+                print_help();
+                process::exit(2);
+            }
         }
         i += 1;
     }
 
     match action.as_deref() {
+        Some("serve-mcp") => {
+            serve_mcp_stdio(&storage_dir);
+        }
         Some("list") => {
-            list_loops(&storage_dir)?;
+            print_list(&storage_dir)?;
         }
         Some("inspect") => {
-            if let Some(id) = target_id {
-                inspect_loop(&id, &storage_dir)?;
-            } else {
-                eprintln!("❌ Error: --inspect requires a loop ID argument.");
+            let id = target_id.as_deref().unwrap_or("");
+            if let Err(e) = inspect_loop(id, &storage_dir) {
+                eprintln!(
+                    "Error inspecting loop '{}' in {:?}: {}. Try: zeroloop --list --storage-dir {:?}",
+                    id, storage_dir, e, storage_dir
+                );
+                process::exit(1);
             }
         }
         Some("verify") => {
-            if let Some(id) = target_id {
-                let loop_inst = DurableLoop::load(&id, Some(&storage_dir))?;
-                let (valid, count, msg) = loop_inst.journal.verify_chain()?;
-                if valid {
-                    println!("✅ Cryptographic Integrity VERIFIED: {}/{} events strictly chained.", count, count);
-                } else {
-                    println!("❌ Cryptographic Integrity COMPROMISED: {}", msg);
-                    std::process::exit(1);
+            let id = target_id.as_deref().unwrap_or("");
+            match DurableLoop::load_read_only(id, Some(&storage_dir)) {
+                Ok(loop_inst) => {
+                    let (valid, count, msg) = loop_inst.journal.verify_chain()?;
+                    if valid {
+                        println!("✅ Cryptographic Integrity VERIFIED: {}/{} events strictly chained.", count, count);
+                    } else {
+                        println!("❌ Cryptographic Integrity COMPROMISED: {}", msg);
+                        process::exit(1);
+                    }
                 }
-            } else {
-                eprintln!("❌ Error: --verify requires a loop ID argument.");
+                Err(e) => {
+                    eprintln!(
+                        "Error verifying loop '{}' in {:?}: {}. Try: zeroloop --list --storage-dir {:?}",
+                        id, storage_dir, e, storage_dir
+                    );
+                    process::exit(1);
+                }
             }
         }
         Some("resume") => {
-            if let Some(id) = target_id {
-                let mut loop_inst = DurableLoop::load(&id, Some(&storage_dir))?;
-                let payload: Value = approval_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or(json!({"approved": true}));
-                println!("▶️  Resuming loop [{}] with payload: {}...", loop_inst.loop_id, payload);
-                loop_inst.resume(Some(&payload))?;
-                println!("✅ Loop [{}] resumed to state: {}. Ready for next node.", loop_inst.loop_id, loop_inst.state.as_str());
+            let id = target_id.as_deref().unwrap_or("");
+            let payload: Value = if let Some(ref raw) = approval_json {
+                let parsed: Value = match serde_json::from_str(raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Error: Invalid JSON in --approval payload: {}", e);
+                        process::exit(2);
+                    }
+                };
+                if !parsed.is_object() {
+                    eprintln!("Error: --approval must decode to a JSON object.");
+                    process::exit(2);
+                }
+                parsed
             } else {
-                eprintln!("❌ Error: --resume requires a loop ID argument.");
+                json!({"approved": true})
+            };
+
+            let ro_loop = match DurableLoop::load_read_only(id, Some(&storage_dir)) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!(
+                        "Error finding loop '{}' in {:?}: {}. Try: zeroloop --list --storage-dir {:?}",
+                        id, storage_dir, e, storage_dir
+                    );
+                    process::exit(1);
+                }
+            };
+            if ro_loop.state != LoopState::Paused {
+                eprintln!(
+                    "Error: Cannot resume loop [{}] in state {}; must be PAUSED.",
+                    ro_loop.loop_id,
+                    ro_loop.state.as_str()
+                );
+                process::exit(1);
             }
+            drop(ro_loop);
+
+            let key_count = payload.as_object().map(|m| m.len()).unwrap_or(0);
+            let mut loop_inst = DurableLoop::load(id, Some(&storage_dir))?;
+            loop_inst.resume(Some(&payload))?;
+            println!(
+                "✅ Loop [{}] resumed (PAUSED -> {}, approval_keys={}).",
+                loop_inst.loop_id,
+                loop_inst.state.as_str(),
+                key_count
+            );
         }
         Some("prune") => {
             let cfg = StorageConfig {
@@ -297,10 +490,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Some("print-config") => {
-            print_claude_desktop_config();
+            print_claude_desktop_config(&storage_dir);
         }
         _ => {
             print_help();
+            process::exit(2);
         }
     }
 

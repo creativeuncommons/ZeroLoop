@@ -1,29 +1,29 @@
 # ZeroLoop Usage Manual & Developer Guide
 
-## 1. Architecture Overview & Core Guarantees
+## 1. Architecture Overview & Guarantees
 
-ZeroLoop provides Temporal-grade durable execution for AI agents through atomic SQLite WAL event-sourcing:
-* **Architecture**: Append-only event-sourced state journal linking all events with cryptographic SHA-256 hashes.
-* **Deterministic Crash Recovery**: Rehydrates exact state in under 5ms upon process crash.
-* **Idempotency Gate**: Tool idempotency via `hash(step_idx, tool_name, sanitized_inputs)` prevents duplicate mutating side-effects.
-* **Guarantees**: Zero runtime dependencies (100% Python standard library), thread-safe WAL concurrency, and FIFO auto-pruning.
+ZeroLoop provides SQLite WAL event-sourcing for autonomous agents with **zero third-party Python dependencies**:
+* **Unbounded Tamper-Evident Ledger**: Append-only event journal chained with v2 SHA-256 digests (`verify_chain()` audits every row unbounded).
+* **Deterministic Step Replay & Crash Recovery**: Interrupted `RUNNING` loops rehydrate context from checkpoints (with `LOOP_INIT` fallback) and replay completed step sequences safely via `DurableLoop.load(loop_id)`.
+* **Atomic Idempotency Claiming**: Claims each tool invocation before execution (`CLAIMED` -> `COMMITTED` / `INDETERMINATE`), passes `zeroloop_idempotency_key` to compatible handlers, and raises `LoopReconciliationRequired` if an interrupted effect needs explicit reconciliation.
+* **Pure Stdlib**: Uses `sqlite3`, `json`, `hashlib`, `uuid`, `time`, `fcntl` (POSIX), `dataclasses`, `enum`.
 
-## 2. Quickstart & Installation
+## 2. Quickstart & Environment Variables
 
-ZeroLoop has **zero third-party dependencies**. It runs on Python 3.10+ using only standard library modules.
-
-Add `zeroloop-py` to your `sys.path` or copy `zeroloop.py` directly into your agent repository:
+Run directly from repository root (with `PYTHONPATH=zeroloop-py` for scripts importing `zeroloop`). By default ZeroLoop stores journals in a writable workspace-local directory:
 
 ```bash
-export ZEROLOOP_STORAGE_DIR="/var/log/zeroloop/journals"
+export ZEROLOOP_STORAGE_DIR=".zeroloop/journals"
 export ZEROLOOP_MAX_STORAGE_MB="250.0"
 export ZEROLOOP_RETENTION_DAYS="7"
 export ZEROLOOP_MIN_DISK_FREE_GB="5.0"
 ```
 
+> **Production Deployment Note:** For system services, point `ZEROLOOP_STORAGE_DIR` to a dedicated directory owned and writable by the service account (e.g. `/var/log/zeroloop/journals` with `chmod 700`).
+
 ---
 
-## 2. Core Python Patterns
+## 3. Core Python Patterns
 
 ### Pattern A: Standard Agent Loop
 ```python
@@ -42,7 +42,7 @@ loop.step_start("summarize_findings")
 summary = loop.execute_tool(
     tool_name="summarizer",
     tool_fn=lambda count: f"Synthesized {count} papers into key takeaways.",
-    inputs={"count": 15}
+    inputs={"count": 15},
 )
 loop.step_complete(outputs={"summary": summary})
 
@@ -51,17 +51,17 @@ print(receipt.render())
 ```
 
 ### Pattern B: Decorator Syntax (`@durable_loop`)
+`@durable_loop` supports deterministic crash-and-rerun execution across standard functions (generator functions are rejected at decoration time with `TypeError`; `loop` is injected only when declared in the signature):
+
 ```python
 from zeroloop import durable_loop, DurableLoop
 
 @durable_loop(task_name="autonomous_coder")
 def run_coding_agent(repo_url: str, issue_id: str, loop: DurableLoop = None):
     loop.step_start("clone_repo", {"url": repo_url})
-    # Clone repo logic...
     loop.step_complete({"cloned": True})
 
     loop.step_start("fix_bug", {"issue": issue_id})
-    # Fix bug logic...
     loop.step_complete({"fixed": True})
 
     return "PR opened: #42"
@@ -69,37 +69,48 @@ def run_coding_agent(repo_url: str, issue_id: str, loop: DurableLoop = None):
 result = run_coding_agent("https://github.com/example/repo", "issue_10")
 ```
 
-### Pattern C: Asynchronous Human-in-the-Loop Pause & Resume
+### Pattern C: Human-in-the-Loop Pause & Separate-Process Resume
+
+Process 1 pauses and exits cleanly:
 ```python
 from zeroloop import DurableLoop, LoopPausedException
 
-loop = DurableLoop(loop_id="wire_transfer_55")
-loop.start()
+def run_wire_worker(storage_dir: str = ".zeroloop/journals"):
+    loop = DurableLoop(loop_id="wire_transfer_55", storage_dir=storage_dir)
+    loop.start()
 
-loop.step_start("verify_balance")
-loop.step_complete({"balance": 50000})
+    loop.step_start("verify_balance")
+    loop.step_complete({"balance": 50000})
 
-loop.step_start("request_wire_authorization")
-# Pause execution and cleanly exit process
-try:
-    loop.pause(
-        reason="manager_approval_required",
-        checkpoint={"target_amount": 25000, "currency": "USD"}
-    )
-except LoopPausedException:
-    print("Process cleanly exited. Zero memory or threads held.")
+    loop.step_start("request_wire_authorization")
+    try:
+        loop.pause(
+            reason="manager_approval_required",
+            checkpoint={"target_amount": 25000, "currency": "USD"},
+        )
+    except LoopPausedException:
+        print("Paused cleanly. Worker released.")
+        return
+
+run_wire_worker()
 ```
 
-When approval arrives:
+Later, in Process 2 against the same `storage_dir`, resume with approval metadata and pass `zeroloop_idempotency_key` to an idempotent transfer destination (reconciling via `reconcile_tool_call` if an outage leaves status `INDETERMINATE`):
 ```python
-resumed_loop = DurableLoop.load("wire_transfer_55")
-resumed_loop.resume(approval_payload={"approved": True, "signed_by": "alice@acme.com"})
+from zeroloop import DurableLoop
+
+def wire_api(amt: float, approver: str, zeroloop_idempotency_key: str) -> dict:
+    # Downstream destination deduplicates on zeroloop_idempotency_key
+    return {"status": "SUCCESS", "tx": "0xABC", "idempotency_key": zeroloop_idempotency_key[:12]}
+
+resumed_loop = DurableLoop.load("wire_transfer_55", storage_dir=".zeroloop/journals")
+resumed_loop.resume(approval_payload={"approved": True, "reviewer": "alice_ops", "ticket": "APR-55"})
 
 resumed_loop.step_start("execute_transfer")
 transfer_res = resumed_loop.execute_tool(
     "wire_api",
-    lambda amt, approver: {"status": "SUCCESS", "tx": "0xABC"},
-    {"amt": 25000, "approver": "alice@acme.com"}
+    wire_api,
+    {"amt": 25000, "approver": "alice_ops"},
 )
 resumed_loop.step_complete({"transfer": transfer_res})
 receipt = resumed_loop.complete("Transfer finalized")
@@ -108,51 +119,38 @@ print(receipt.render())
 
 ---
 
-## 3. CLI Command Reference
+## 4. CLI Command Reference (Run from Repository Root)
 
-### Listing Loops
-```bash
-python3 zeroloop.py --list
-```
-Output:
-```text
-⚡ ZeroLoop Durable Execution Registry:
-=========================================================================================================
-LOOP ID            | STATE       | STEPS  | COST ($)  | ACTIVE   | CREATED (UTC)       | TASK / NOTE
----------------------------------------------------------------------------------------------------------
-wire_transfer_55   | ⏸️  PAUSED   | 2      | $0.0000   | 0.05s    | 2026-11-11 08:30:00 | wire_transfer (Paused: manager_approval_required)
-agent_session_101  | ✅ DONE     | 2      | $0.0015   | 1.24s    | 2026-11-11 08:25:12 | research_market
-=========================================================================================================
-```
+Note: Pass consistent `--storage-dir <DIR>` (default `.zeroloop/journals`) across commands.
 
-### Inspecting an Execution DAG
 ```bash
-python3 zeroloop.py --inspect agent_session_101
-```
+# 1. List all loops (read-only)
+python3 zeroloop-py/zeroloop.py --list --storage-dir .zeroloop/journals
 
-### Resuming via CLI
-```bash
-python3 zeroloop.py --resume wire_transfer_55 --approval '{"approved": true, "auth_code": "SEC-88"}'
-```
+# 2. Inspect a loop's DAG & events (read-only: zero writes, crash_recoveries preserved)
+python3 zeroloop-py/zeroloop.py --inspect agent_session_101 --storage-dir .zeroloop/journals
 
-### Cryptographic Audit
-```bash
-python3 zeroloop.py --verify agent_session_101
-```
+# 3. Verify cryptographic integrity across ALL events (read-only: exits 1 on tamper)
+python3 zeroloop-py/zeroloop.py --verify agent_session_101 --storage-dir .zeroloop/journals
 
-### Storage Auto-Pruning
-```bash
-python3 zeroloop.py --prune
-```
+# 4. Resume a PAUSED loop (validates PAUSED state & JSON object --approval; never logs secret values)
+python3 zeroloop-py/zeroloop.py --resume wire_transfer_55 --storage-dir .zeroloop/journals --approval '{"approved": true, "ticket": "CHG-88"}'
 
-### Claude Desktop MCP Configuration
-```bash
-python3 zeroloop.py --print-config
+# 5. Prune COMPLETED/FAILED loops (always returns 5-field report and exits 0 even on fresh/absent dir)
+python3 zeroloop-py/zeroloop.py --prune --storage-dir .zeroloop/journals
+
+# 6. Emit pure JSON MCP client config (points to zeroloop.py --serve-mcp with resolved storage config)
+python3 zeroloop-py/zeroloop.py --print-config --storage-dir .zeroloop/journals > mcp_zeroloop.json
+
+# 7. Launch JSON-RPC 2.0 stdio MCP server
+python3 zeroloop-py/zeroloop.py --serve-mcp --storage-dir .zeroloop/journals
 ```
 
 ---
 
-## 4. Integration Bridges
+## 5. Explicit Integration Bridges
+
+ZeroLoop itself stores raw inputs/outputs unless explicitly transformed via a bridge or sanitizer:
 
 ### ZeroMCP Bridge
 ```python
@@ -162,7 +160,7 @@ supervisor = ZeroMCPSupervisor(loop)
 output = supervisor.dispatch(
     tool_name="database_migrate",
     tool_fn=my_db_migration_fn,
-    params={"version": "v2.1.0"}
+    params={"version": "v2.1.0"},
 )
 ```
 
@@ -173,11 +171,11 @@ from bridges.hypergate_bridge import ZeroLoopHyperGateInterceptor
 interceptor = ZeroLoopHyperGateInterceptor(loop, router=my_hypergate_router)
 response = interceptor.route_and_execute_llm(
     prompt="Explain quantum entanglement",
-    max_cost_limit_usd=0.05
+    max_cost_limit_usd=0.05,
 )
 ```
 
-### ZeroLeak Bridge
+### ZeroLeak Bridge (Privacy Scrubbing at Journal Boundary)
 ```python
 from bridges.zeroleak_bridge import ZeroLoopSanitizer
 
@@ -191,6 +189,5 @@ from bridges.agenttrace_bridge import ZeroLoopTracePublisher
 
 publisher = ZeroLoopTracePublisher()
 span = publisher.start_loop_span(loop)
-# Loop executions...
 publisher.finish_loop_span(span, receipt)
 ```

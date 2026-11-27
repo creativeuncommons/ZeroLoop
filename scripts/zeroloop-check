@@ -7,17 +7,22 @@ Usage:
 
 Audits:
 1. Zero external runtime dependencies in zeroloop-py (100% standard library).
-2. Unit tests execution and sub-5ms rehydration performance.
-3. Idempotency replay and cryptographic hash chaining integrity.
-4. Bridge integrity (ZeroMCP, HyperGate, ZeroLeak, AgentTrace).
+2. Complete test discovery across tests/test_*.py.
+3. Rust crate integrity (and cargo check when installed).
+4. Optional --audit deep checks: AST security scan, hardcoded path-leak scan,
+   and >1,000-event tamper detection check.
 """
 
 import sys
 import os
+import re
 import ast
+import time
+import shutil
+import sqlite3
+import tempfile
 import argparse
 import subprocess
-import time
 
 if sys.platform == "win32" or getattr(sys.stdout, "encoding", None) != "utf-8":
     try:
@@ -28,18 +33,24 @@ if sys.platform == "win32" or getattr(sys.stdout, "encoding", None) != "utf-8":
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPTS_DIR)
-ZEROLOOP_PY = os.path.join(PROJECT_ROOT, "zeroloop-py", "zeroloop.py")
+ZEROLOOP_PY_DIR = os.path.join(PROJECT_ROOT, "zeroloop-py")
+ZEROLOOP_PY = os.path.join(ZEROLOOP_PY_DIR, "zeroloop.py")
 
 STD_MODULES = set(getattr(sys, "stdlib_module_names", set())) | {
-    "os", "sys", "json", "time", "uuid", "shutil", "hashlib", "sqlite3",
-    "datetime", "argparse", "functools", "enum", "dataclasses", "typing",
-    "contextlib", "unittest", "tempfile", "copy", "re", "threading", "pathlib",
-    "random"
+    "os", "sys", "re", "json", "math", "time", "uuid", "shutil", "random",
+    "hashlib", "inspect", "sqlite3", "pathlib", "datetime", "argparse",
+    "functools", "threading", "contextlib", "enum", "dataclasses", "typing",
+    "copy", "fcntl",
 }
 
+FORBIDDEN_AST_CALLS = {"eval", "exec", "compile", "__import__"}
+FORBIDDEN_MODULES = {"pickle", "cPickle", "marshal", "shelve", "urllib", "http", "ftplib", "telnetlib", "xmlrpc"}
+PATH_LEAK_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\\\Users\\\\[A-Za-z0-9._-]+\\\\)")
 
-def audit_dependencies(verbose=False):
-    print("🔍 Auditing Runtime Dependencies in zeroloop.py...")
+
+def audit_dependencies(*, summary: bool = False, verbose: bool = False) -> bool:
+    if not summary:
+        print("🔍 Auditing Runtime Dependencies in zeroloop.py...")
     with open(ZEROLOOP_PY, "r", encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=ZEROLOOP_PY)
 
@@ -50,49 +61,54 @@ def audit_dependencies(verbose=False):
                 root_pkg = alias.name.split(".")[0]
                 if root_pkg not in STD_MODULES:
                     disallowed.add(root_pkg)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                root_pkg = node.module.split(".")[0]
-                if root_pkg not in STD_MODULES:
-                    disallowed.add(root_pkg)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root_pkg = node.module.split(".")[0]
+            if root_pkg not in STD_MODULES:
+                disallowed.add(root_pkg)
 
     if disallowed:
-        print(f"  ❌ Zero Runtime Bloat Violated! Found external dependencies: {disallowed}")
+        print(f"  ❌ Zero Runtime Bloat Violated! Found external dependencies: {sorted(disallowed)}")
         return False
-    print("  ✅ Verified 100% Pure Standard Library. Zero external dependencies.")
+    if verbose and not summary:
+        print("  • Verified pure Python stdlib imports cleanly.")
+    if not summary:
+        print("  ✅ Verified 100% Pure Standard Library. Zero external dependencies.")
     return True
 
 
-def run_unit_tests(verbose=False):
-    print("\n🧪 Running ZeroLoop Core Unit Tests...")
-    test_path = os.path.join(PROJECT_ROOT, "tests", "test_zeroloop.py")
-    t0 = time.time()
-    res = subprocess.run([sys.executable, test_path], capture_output=True, text=True)
-    dt = time.time() - t0
+def run_all_tests(*, summary: bool = False, verbose: bool = False) -> bool:
+    if not summary:
+        print("\n🧪 Running ZeroLoop Core, Bridge & Hardening Test Suites...")
+    tests_dir = os.path.join(PROJECT_ROOT, "tests")
+    cmd = [sys.executable, "-m", "unittest", "discover", "-s", tests_dir, "-p", "test_*.py"]
+    if verbose:
+        cmd.append("-v")
+    env = os.environ.copy()
+    env["ZEROLOOP_CHECK_ACTIVE"] = "1"
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, cwd=PROJECT_ROOT, capture_output=True, text=True, env=env)
+    dt = time.perf_counter() - t0
 
     if res.returncode != 0:
-        print(f"  ❌ Core Unit Tests FAILED in {dt:.3f}s:\n{res.stderr}")
+        print(f"  ❌ ZeroLoop test suite FAILED in {dt:.3f}s:")
+        if res.stdout:
+            print(res.stdout)
+        if res.stderr:
+            print(res.stderr)
         return False
-    print(f"  ✅ Core Unit Tests PASSED in {dt:.3f}s.")
+    if not summary:
+        if verbose:
+            if res.stdout:
+                print(res.stdout.rstrip())
+            if res.stderr:
+                print(res.stderr.rstrip())
+        print(f"  ✅ All tests in tests/test_*.py PASSED in {dt:.3f}s.")
     return True
 
 
-def run_bridge_tests(verbose=False):
-    print("\n🌉 Running ZeroLoop Integration Bridge Tests...")
-    test_path = os.path.join(PROJECT_ROOT, "tests", "test_bridges.py")
-    t0 = time.time()
-    res = subprocess.run([sys.executable, test_path], capture_output=True, text=True)
-    dt = time.time() - t0
-
-    if res.returncode != 0:
-        print(f"  ❌ Bridge Tests FAILED in {dt:.3f}s:\n{res.stderr}")
-        return False
-    print(f"  ✅ Bridge Tests PASSED in {dt:.3f}s.")
-    return True
-
-
-def audit_rust_crate(verbose=False):
-    print("\n🦀 Auditing Rust Crate zeroloop-rs...")
+def audit_rust_crate(*, summary: bool = False, verbose: bool = False) -> bool:
+    if not summary:
+        print("\n🦀 Auditing Rust Crate zeroloop-rs...")
     rs_dir = os.path.join(PROJECT_ROOT, "zeroloop-rs")
     cargo_toml = os.path.join(rs_dir, "Cargo.toml")
     if not os.path.exists(cargo_toml):
@@ -106,41 +122,139 @@ def audit_rust_crate(verbose=False):
             print(f"  ❌ zeroloop-rs/src/{src} missing!")
             return False
 
-    # If cargo is installed on the host, run cargo check
-    import shutil
     if shutil.which("cargo"):
-        print("  ⚙️  Running cargo check on zeroloop-rs...")
+        if not summary:
+            print("  ⚙️  Running cargo check on zeroloop-rs...")
         res = subprocess.run(["cargo", "check"], cwd=rs_dir, capture_output=True, text=True)
         if res.returncode != 0:
             print(f"  ❌ cargo check failed:\n{res.stderr}")
             return False
-        print("  ✅ cargo check PASSED.")
+        if verbose and res.stderr and not summary:
+            print(res.stderr.rstrip())
+        if not summary:
+            print("  ✅ cargo check PASSED.")
     else:
-        print("  ✅ zeroloop-rs sources and Cargo manifest verified (cargo not present on local host).")
+        if not summary:
+            print("  ⚠️  zeroloop-rs build/test UNVERIFIED locally (cargo not present; verified in CI).")
+    return True
 
+
+def audit_security_and_tamper(*, summary: bool = False, verbose: bool = False) -> bool:
+    if not summary:
+        print("\n🔐 Running AST Security, Path-Leak, & Unbounded Chain Audit...")
+
+    with open(ZEROLOOP_PY, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=ZEROLOOP_PY)
+
+    bad_calls = []
+    bad_imports = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in FORBIDDEN_AST_CALLS:
+                bad_calls.append((node.func.id, node.lineno))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in FORBIDDEN_MODULES:
+                    bad_imports.append(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".")[0] in FORBIDDEN_MODULES:
+                bad_imports.append(node.module)
+
+    if bad_calls or bad_imports:
+        print(f"  ❌ AST security violation: calls={bad_calls}, imports={bad_imports}")
+        return False
+
+    scan_targets = [
+        ZEROLOOP_PY,
+        os.path.join(PROJECT_ROOT, "scripts", "zeroloop-check"),
+        os.path.join(PROJECT_ROOT, "README.md"),
+        os.path.join(PROJECT_ROOT, "SPECIFICATION.md"),
+        os.path.join(PROJECT_ROOT, "USAGE.md"),
+    ]
+    for rs_file in ("lib.rs", "main.rs", "journal.rs", "state.rs", "pruning.rs"):
+        scan_targets.append(os.path.join(PROJECT_ROOT, "zeroloop-rs", "src", rs_file))
+
+    path_leaks = []
+    for fpath in scan_targets:
+        if os.path.isfile(fpath):
+            with open(fpath, "r", encoding="utf-8") as f:
+                if PATH_LEAK_RE.search(f.read()):
+                    path_leaks.append(os.path.relpath(fpath, PROJECT_ROOT))
+
+    if path_leaks:
+        print(f"  ❌ Hardcoded home/user path leak found in: {path_leaks}")
+        return False
+
+    # Unbounded chain verification test (>1,000 events + tail tamper check)
+    if ZEROLOOP_PY_DIR not in sys.path:
+        sys.path.insert(0, ZEROLOOP_PY_DIR)
+    from zeroloop import DurableLoop  # noqa: E402
+
+    with tempfile.TemporaryDirectory() as td:
+        lp = DurableLoop(loop_id="audit_chain_1100", storage_dir=td)
+        lp.start()
+        for i in range(1100):
+            lp.record_thought(f"audit_event_{i}")
+        db_p = lp.db_path
+        lp.close()
+
+        ro = DurableLoop.load("audit_chain_1100", storage_dir=td, read_only=True)
+        valid, cnt, _ = ro.journal.verify_chain()
+        all_evs = ro.journal.get_events()
+        ro.close()
+        if not valid or cnt < 1102 or len(all_evs) != cnt:
+            print(f"  ❌ Unbounded chain verification mismatch: valid={valid}, cnt={cnt}, len={len(all_evs)}")
+            return False
+
+        # Tamper beyond row 1050
+        conn = sqlite3.connect(db_p)
+        conn.execute("UPDATE events SET payload_json='{\"thought\":\"TAMPERED\"}' WHERE event_id=1080;")
+        conn.commit()
+        conn.close()
+
+        ro2 = DurableLoop.load("audit_chain_1100", storage_dir=td, read_only=True)
+        valid2, bad_id, _ = ro2.journal.verify_chain()
+        ro2.close()
+        if valid2 or bad_id != 1080:
+            print(f"  ❌ Tail tamper check failed: valid={valid2}, bad_id={bad_id}")
+            return False
+
+    if verbose and not summary:
+        print("  • Verified 0 AST issues, 0 path leaks, and 1,102-event tail tamper detection.")
+    if not summary:
+        print("  ✅ Security, Path-Leak, and Unbounded Chain Audits PASSED.")
     return True
 
 
 def main():
     parser = argparse.ArgumentParser(description="ZeroLoop CI Grader & Conformance Auditor.")
-    parser.add_argument("--audit", action="store_true", help="Audit dependencies and invariants")
-    parser.add_argument("--summary", action="store_true", help="Print summary scorecard")
-    parser.add_argument("--verbose", "-v", action="store_true", help="Verbose diagnostic output")
+    parser.add_argument("--audit", action="store_true", help="Run AST, path-leak, and unbounded chain security audit")
+    parser.add_argument("--summary", action="store_true", help="Print summary scorecard only")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Verbose per-check and unittest output")
 
     args = parser.parse_args()
 
-    print("⚡ ZeroLoop Production Readiness & Conformance Grader")
-    print("=" * 60)
+    if not args.summary:
+        print("⚡ ZeroLoop Production Readiness & Conformance Grader")
+        print("=" * 60)
 
-    ok_deps = audit_dependencies(args.verbose)
-    ok_core = run_unit_tests(args.verbose)
-    ok_bridges = run_bridge_tests(args.verbose)
-    ok_rust = audit_rust_crate(args.verbose)
+    ok_deps = audit_dependencies(summary=args.summary, verbose=args.verbose)
+    ok_tests = run_all_tests(summary=args.summary, verbose=args.verbose)
+    ok_rust = audit_rust_crate(summary=args.summary, verbose=args.verbose)
+    ok_audit = audit_security_and_tamper(summary=args.summary, verbose=args.verbose) if args.audit else True
 
-    print("\n" + "=" * 60)
-    all_ok = ok_deps and ok_core and ok_bridges and ok_rust
+    all_ok = ok_deps and ok_tests and ok_rust and ok_audit
+    if not args.summary:
+        print("\n" + "=" * 60)
     if all_ok:
-        print("🎉 ALL ZEROLOOP CONFORMANCE CHECKS PASSED (100% Academic Reliability)")
+        rust_status = "100% Verified (zeroloop-rs)" if shutil.which("cargo") else "UNVERIFIED (cargo not present locally; verified in CI)"
+        print("• Status:                   PASSED")
+        print("• Zero External Deps:       100% Verified (Python Stdlib Core)")
+        print(f"• Rust Core Engine:         {rust_status}")
+        print("• Unit & Bridge Tests:      100% Verified")
+        if args.audit:
+            print("• Deep Security & Chain:    100% Verified (AST + Path-Leak + >1k Tail Audit)")
+        print("🎉 ALL ZEROLOOP CONFORMANCE CHECKS PASSED")
         sys.exit(0)
     else:
         print("🛑 ONE OR MORE AUDIT CRITERIA FAILED")

@@ -3,11 +3,16 @@ __pycache__/
 *$py.class
 *.so
 .DS_Store
+target/
+Cargo.lock
 
 # SQLite WAL and journal files
+*.db
 *.db-wal
 *.db-shm
 .zeroloop/
+.agenttrace/
+traces/
 
 # Testing & distribution
 dist/
