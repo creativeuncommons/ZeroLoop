@@ -2,7 +2,7 @@
 
 > **Ultra-lean, zero-external-dependency, event-sourced durable execution state machine designed to replace fragile in-memory `while True` loops in autonomous AI agents.**
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-APACHE)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Pure%20Stdlib)-brightgreen.svg)]()
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Rehydration](https://img.shields.io/badge/Rehydration-5.91%20ms%20(7k%20events)-purple.svg)](benchmarks/)
@@ -179,4 +179,10 @@ python3 benchmarks/stress_and_security.py
 
 ## 8. License
 
-Distributed under the [Apache License 2.0](LICENSE). Designed and maintained by the CreativeUnCommons Team.
+Dual-licensed under either of:
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository shall be dual-licensed as above, without any additional terms or conditions.
+
+Designed and maintained by J.C. Van Ocker / CreativeUnCommons.
