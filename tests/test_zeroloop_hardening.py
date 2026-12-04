@@ -238,12 +238,16 @@ class TestZeroLoopHardening(unittest.TestCase):
                 [sys.executable, str(ZEROLOOP_CLI), "--inspect", "ro_preserve_01", "--storage-dir", self.test_dir],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(ins.returncode, 0)
             ver = subprocess.run(
                 [sys.executable, str(ZEROLOOP_CLI), "--verify", "ro_preserve_01", "--storage-dir", self.test_dir],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(ver.returncode, 0)
 
@@ -274,6 +278,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             [sys.executable, str(ZEROLOOP_CLI), "--verify", "unbounded_1250", "--storage-dir", self.test_dir],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(ok_res.returncode, 0)
 
@@ -288,6 +294,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             [sys.executable, str(ZEROLOOP_CLI), "--verify", "unbounded_1250", "--storage-dir", self.test_dir],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(bad_ts.returncode, 1)
 
@@ -302,6 +310,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             [sys.executable, str(ZEROLOOP_CLI), "--verify", "unbounded_1250", "--storage-dir", self.test_dir],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(bad_pl.returncode, 1)
 
@@ -341,6 +351,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             [sys.executable, str(ZEROLOOP_CLI), "--prune", "--storage-dir", absent],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(cli_prune.returncode, 0)
         self.assertIn("0 journals pruned", cli_prune.stdout)
@@ -357,6 +369,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             [sys.executable, str(ZEROLOOP_CLI), "--print-config", "--storage-dir", self.test_dir],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(cfg_res.returncode, 0)
         cfg = json.loads(cfg_res.stdout)  # Must be strict valid pure JSON
@@ -397,6 +411,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             [sys.executable, str(ZEROLOOP_CLI), "--inspect", "no_such_loop", "--storage-dir", self.test_dir],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(miss.returncode, 1)
         self.assertIn("--list", miss.stderr)
@@ -407,12 +423,16 @@ class TestZeroLoopHardening(unittest.TestCase):
             [sys.executable, str(ZEROLOOP_CLI), "--resume", "mcp_demo_01", "--approval", "{bad", "--storage-dir", self.test_dir],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(bad_json.returncode, 2)
         bad_type = subprocess.run(
             [sys.executable, str(ZEROLOOP_CLI), "--resume", "mcp_demo_01", "--approval", "[1,2]", "--storage-dir", self.test_dir],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(bad_type.returncode, 2)
 
@@ -430,6 +450,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(ok_resume.returncode, 0)
         self.assertNotIn("PRIVATE_TOKEN_XYZ", ok_resume.stdout)
@@ -439,6 +461,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             [sys.executable, str(ZEROLOOP_CLI), "--resume", "mcp_demo_01", "--storage-dir", self.test_dir],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(bad_res.returncode, 1)
         ro_chk = DurableLoop.load("mcp_demo_01", storage_dir=self.test_dir, read_only=True)
@@ -452,6 +476,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             cwd=str(PROJECT_ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(help_res.returncode, 0)
 
@@ -468,6 +494,8 @@ class TestZeroLoopHardening(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(qs_res.returncode, 0, qs_res.stderr)
         self.assertIn("VERIFIED", qs_res.stdout)
@@ -489,6 +517,8 @@ class TestZeroLoopHardening(unittest.TestCase):
                 [sys.executable, str(ZEROLOOP_CHECK), "--summary"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(sum_res.returncode, 0)

@@ -163,10 +163,22 @@ def _format_ns_iso(ts_ns: int) -> str:
     return dt.isoformat(timespec="microseconds")
 
 
+_ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)([Zz]|[+-]\d{2}:\d{2})$")
+
+
 def _parse_iso_to_epoch_micros(ts_iso: str) -> Optional[int]:
     if not isinstance(ts_iso, str) or not ts_iso:
         return None
-    normalized = ts_iso[:-1] + "+00:00" if ts_iso.endswith("Z") else ts_iso
+    m = _ISO_FRAC_RE.match(ts_iso)
+    if m:
+        prefix, frac, tz = m.groups()
+        frac6 = (frac + "000000")[:6]
+        tz_norm = "+00:00" if tz in ("Z", "z") else tz
+        normalized = f"{prefix}.{frac6}{tz_norm}"
+    elif ts_iso.endswith(("Z", "z")):
+        normalized = ts_iso[:-1] + "+00:00"
+    else:
+        normalized = ts_iso
     try:
         dt = datetime.datetime.fromisoformat(normalized)
     except ValueError:
@@ -2582,6 +2594,12 @@ def _print_missing_loop_error(loop_id: str, storage_dir: Optional[str]):
 
 
 def main():
+    if sys.platform == "win32" or getattr(sys.stdout, "encoding", None) != "utf-8":
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(
         description="ZeroLoop: Ultra-lean, zero-dependency, event-sourced durable agent state machine."
     )
