@@ -165,6 +165,18 @@ cd zeroloop-rs && cargo build --release
 
 ---
 
+## 7.5 Reproducible Stress, SIGKILL Chaos & Security Verification
+
+Verified across both **Apple Silicon (`macOS arm64`)** and **Colab `Linux x86_64` (`Python 3.13.16`)** (real OS `SIGKILL` chaos, multi-process WAL contention, SHA-256 tamper matrix, and path-traversal checks):
+- **`macOS arm64`:** [STRESS_AND_SECURITY_REPORT.md](benchmarks/STRESS_AND_SECURITY_REPORT.md) / [stress_security_receipt.json](benchmarks/stress_security_receipt.json) — `10/10` blocked (`0` fails); `12/12` OS `SIGKILL` recoveries with `0` ledger dups, `2,000/2,000` WAL events verified.
+- **`Linux x86_64`:** [LINUX_X86_64_STRESS_REPORT.md](benchmarks/LINUX_X86_64_STRESS_REPORT.md) / [linux_x86_64_receipt.json](benchmarks/linux_x86_64_receipt.json) — `10/10` blocked (`0` fails); `12/12` OS `SIGKILL` recoveries with `0` ledger dups, `2,000/2,000` WAL events verified.
+
+```bash
+python3 benchmarks/stress_and_security.py
+```
+
+---
+
 ## 8. License
 
 Distributed under the [Apache License 2.0](LICENSE). Designed and maintained by the CreativeUnCommons Team.

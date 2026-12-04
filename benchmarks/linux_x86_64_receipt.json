@@ -1,0 +1,128 @@
+{
+  "package": "ZeroLoop",
+  "metadata": {
+    "timestamp_utc": "2026-12-04T00:22:23.646394+00:00",
+    "git_sha": "workspace",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu_count": 12,
+    "python_version": "3.13.16",
+    "peak_rss_mb": 32.05,
+    "quick": false,
+    "total_elapsed_s": 4.749
+  },
+  "stress": {
+    "sigkill_chaos": {
+      "loops_killed": 12,
+      "recovered": 12,
+      "chains_verified": 12,
+      "external_ledger_corruptions_or_dups": 0,
+      "duplicates_prevented_by_idempotency": 36,
+      "elapsed_s": 2.255,
+      "passed": true
+    },
+    "multiprocess_wal": {
+      "processes": 8,
+      "expected_events": 2000,
+      "verified_events": 2000,
+      "chain_ok": true,
+      "elapsed_s": 0.394
+    },
+    "sharded_subdirs": {
+      "loops_created": 100,
+      "loops_listed": 100,
+      "elapsed_s": 1.909,
+      "passed": true
+    },
+    "passed": true
+  },
+  "exploits": [
+    {
+      "id": "ZL-SEC-01",
+      "category": "TamperDetection",
+      "attack_vector": "Modify stored payload_json",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "verify_chain -> ok=False, msg=Tampered event payload at event 2",
+      "latency_ms": 30.018
+    },
+    {
+      "id": "ZL-SEC-02",
+      "category": "TamperDetection",
+      "attack_vector": "Delete middle event row",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "verify_chain -> ok=False, msg=Broken link at event 3: expected prev_hash 4b9fa1a0682974cb11aa33095a6aac903aedc38c3ced904e597f7fea28388939, got 90f47e8a8c3cd1b35437081661bbce112b081ad4d1ba9919aa91f3925b5aa287",
+      "latency_ms": 26.547
+    },
+    {
+      "id": "ZL-SEC-03",
+      "category": "TamperDetection",
+      "attack_vector": "Modify prev_event_hash link",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "verify_chain -> ok=False, msg=Broken link at event 3: expected prev_hash 62010bd003d87a6b2aa15894ffd1ac3735a082bf0bf2ca10907ba3e15f7e8594, got deadbeef",
+      "latency_ms": 28.109
+    },
+    {
+      "id": "ZL-SEC-04",
+      "category": "TamperDetection",
+      "attack_vector": "Modify event_hash directly",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "verify_chain -> ok=False, msg=Tampered event payload at event 1",
+      "latency_ms": 26.811
+    },
+    {
+      "id": "ZL-SEC-05",
+      "category": "PathTraversal",
+      "attack_vector": "DurableLoop(loop_id='../../evil')",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Invalid loop_id '../../evil': must match ^[A-Za-z0-9_-]{1,64}$",
+      "latency_ms": 0.046
+    },
+    {
+      "id": "ZL-SEC-06",
+      "category": "PathTraversal",
+      "attack_vector": "resolve_journal_path('../../evil')",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Invalid loop_id '../../evil': must match ^[A-Za-z0-9_-]{1,64}$",
+      "latency_ms": 0.006
+    },
+    {
+      "id": "ZL-SEC-07",
+      "category": "SQLInjection",
+      "attack_vector": "SQL injection string in step_name/payload",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "chain_verified=True, events=6",
+      "latency_ms": 18.665
+    },
+    {
+      "id": "ZL-SEC-08",
+      "category": "PayloadBombDoS",
+      "attack_vector": "45-level nested dict",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "ZeroLoopPayloadLimitError: ZeroLoop payload exceeds max nesting depth (32)",
+      "latency_ms": 0.057
+    },
+    {
+      "id": "ZL-SEC-09",
+      "category": "JSONIntegrity",
+      "attack_vector": "Non-finite NaN rejected",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "ZeroLoopPayloadLimitError: Non-finite float (NaN/Inf) is not allowed in ZeroLoop payloads",
+      "latency_ms": 0.007
+    },
+    {
+      "id": "ZL-SEC-10",
+      "category": "PayloadBombDoS",
+      "attack_vector": "Oversized payload > MAX_PAYLOAD_BYTES rejected",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "ZeroLoop payload exceeds max size (1048576 bytes)",
+      "latency_ms": 4.932
+    }
+  ],
+  "security_summary": {
+    "total": 10,
+    "blocked": 10,
+    "known_boundary": 0,
+    "vulnerabilities_failed": 0
+  },
+  "overall_passed": true
+}

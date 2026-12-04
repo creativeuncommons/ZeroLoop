@@ -436,21 +436,26 @@ def resolve_journal_path(
     create_dirs: bool = True,
 ) -> str:
     """
-    Resolves the SQLite journal path for a loop_id.
+    Resolves the SQLite journal path for a loop_id safely inside storage_dir.
     When sharded_subdirs=True, distributes journals across a 2-level hex trie
     (<storage_dir>/<aa>/<bb>/<loop_id>.db) to eliminate directory inode bottlenecks at 100k+ loops.
     """
+    if not isinstance(loop_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", loop_id):
+        raise ValueError(f"Invalid loop_id {loop_id!r}: must match ^[A-Za-z0-9_-]{{1,64}}$")
     s_dir = os.path.abspath(storage_dir)
     if not sharded_subdirs:
         if create_dirs:
             os.makedirs(s_dir, mode=0o700, exist_ok=True)
-        return os.path.join(s_dir, f"{loop_id}.db")
-
-    digest = hashlib.sha256(loop_id.encode("utf-8")).hexdigest()
-    shard_dir = os.path.join(s_dir, digest[:2], digest[2:4])
-    if create_dirs:
-        os.makedirs(shard_dir, mode=0o700, exist_ok=True)
-    return os.path.join(shard_dir, f"{loop_id}.db")
+        resolved = os.path.abspath(os.path.join(s_dir, f"{loop_id}.db"))
+    else:
+        digest = hashlib.sha256(loop_id.encode("utf-8")).hexdigest()
+        shard_dir = os.path.join(s_dir, digest[:2], digest[2:4])
+        if create_dirs:
+            os.makedirs(shard_dir, mode=0o700, exist_ok=True)
+        resolved = os.path.abspath(os.path.join(shard_dir, f"{loop_id}.db"))
+    if os.path.commonpath([s_dir, resolved]) != s_dir:
+        raise ValueError(f"Resolved journal path escapes storage_dir: {loop_id!r}")
+    return resolved
 
 
 def _iter_journal_db_paths(storage_dir: str) -> List[str]:

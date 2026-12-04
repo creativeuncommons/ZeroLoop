@@ -1,0 +1,128 @@
+{
+  "package": "ZeroLoop",
+  "metadata": {
+    "timestamp_utc": "2026-12-03T18:32:33.875958+00:00",
+    "git_sha": "3a83f25",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 12,
+    "python_version": "3.12.2",
+    "peak_rss_mb": 34.41,
+    "quick": false,
+    "total_elapsed_s": 2.152
+  },
+  "stress": {
+    "sigkill_chaos": {
+      "loops_killed": 12,
+      "recovered": 12,
+      "chains_verified": 12,
+      "external_ledger_corruptions_or_dups": 0,
+      "duplicates_prevented_by_idempotency": 36,
+      "elapsed_s": 1.423,
+      "passed": true
+    },
+    "multiprocess_wal": {
+      "processes": 8,
+      "expected_events": 2000,
+      "verified_events": 2000,
+      "chain_ok": true,
+      "elapsed_s": 0.306
+    },
+    "sharded_subdirs": {
+      "loops_created": 100,
+      "loops_listed": 100,
+      "elapsed_s": 0.323,
+      "passed": true
+    },
+    "passed": true
+  },
+  "exploits": [
+    {
+      "id": "ZL-SEC-01",
+      "category": "TamperDetection",
+      "attack_vector": "Modify stored payload_json",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "verify_chain -> ok=False, msg=Tampered event payload at event 2",
+      "latency_ms": 5.455
+    },
+    {
+      "id": "ZL-SEC-02",
+      "category": "TamperDetection",
+      "attack_vector": "Delete middle event row",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "verify_chain -> ok=False, msg=Broken link at event 3: expected prev_hash b7af5d7f066c7a61fde39e585731cf68f80bc83a42a1e8c7b1846d9fcb51e938, got 2b68137659d6d0e97b681afa742d6495c973ff76127175388b2256c58a735bfb",
+      "latency_ms": 5.262
+    },
+    {
+      "id": "ZL-SEC-03",
+      "category": "TamperDetection",
+      "attack_vector": "Modify prev_event_hash link",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "verify_chain -> ok=False, msg=Broken link at event 3: expected prev_hash fb35bca303101e932d07781138fe6e62f664541cdb139201dc6ef0391906aa6f, got deadbeef",
+      "latency_ms": 4.343
+    },
+    {
+      "id": "ZL-SEC-04",
+      "category": "TamperDetection",
+      "attack_vector": "Modify event_hash directly",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "verify_chain -> ok=False, msg=Tampered event payload at event 1",
+      "latency_ms": 4.661
+    },
+    {
+      "id": "ZL-SEC-05",
+      "category": "PathTraversal",
+      "attack_vector": "DurableLoop(loop_id='../../evil')",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Invalid loop_id '../../evil': must match ^[A-Za-z0-9_-]{1,64}$",
+      "latency_ms": 0.018
+    },
+    {
+      "id": "ZL-SEC-06",
+      "category": "PathTraversal",
+      "attack_vector": "resolve_journal_path('../../evil')",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Invalid loop_id '../../evil': must match ^[A-Za-z0-9_-]{1,64}$",
+      "latency_ms": 0.003
+    },
+    {
+      "id": "ZL-SEC-07",
+      "category": "SQLInjection",
+      "attack_vector": "SQL injection string in step_name/payload",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "chain_verified=True, events=6",
+      "latency_ms": 3.55
+    },
+    {
+      "id": "ZL-SEC-08",
+      "category": "PayloadBombDoS",
+      "attack_vector": "45-level nested dict",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "ZeroLoopPayloadLimitError: ZeroLoop payload exceeds max nesting depth (32)",
+      "latency_ms": 0.025
+    },
+    {
+      "id": "ZL-SEC-09",
+      "category": "JSONIntegrity",
+      "attack_vector": "Non-finite NaN rejected",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "ZeroLoopPayloadLimitError: Non-finite float (NaN/Inf) is not allowed in ZeroLoop payloads",
+      "latency_ms": 0.003
+    },
+    {
+      "id": "ZL-SEC-10",
+      "category": "PayloadBombDoS",
+      "attack_vector": "Oversized payload > MAX_PAYLOAD_BYTES rejected",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "ZeroLoop payload exceeds max size (1048576 bytes)",
+      "latency_ms": 2.068
+    }
+  ],
+  "security_summary": {
+    "total": 10,
+    "blocked": 10,
+    "known_boundary": 0,
+    "vulnerabilities_failed": 0
+  },
+  "overall_passed": true
+}

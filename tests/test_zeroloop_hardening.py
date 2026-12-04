@@ -619,6 +619,12 @@ class TestZeroLoopHardening(unittest.TestCase):
         self.assertEqual(paused_f.state, LoopState.FAILED)
         paused_f.close()
 
+    def test_resolve_journal_path_blocks_traversal(self):
+        from zeroloop import resolve_journal_path
+        for bad in ("../../evil", "/etc/passwd", "a/b", "loop\x00x"):
+            with self.assertRaises(ValueError):
+                resolve_journal_path(self.test_dir, bad, create_dirs=False)
+
 
 if __name__ == "__main__":
     unittest.main()
