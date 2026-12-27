@@ -1,5 +1,7 @@
 # ZeroLoop Usage Manual & Developer Guide
 
+> **v2.0 Gate G4 Addition (`audit_outbox_v2.py`):** Same-DB transactional security audit outbox (`AuditOutboxV2`) with separated immutable hash-chained metadata (`audit_chain_events`) and salted erasable payloads (`audit_erasable_payloads` + reserved idempotent `ERASURE_TOMBSTONE`), `BYOKGuard` enforced symmetrically on writes and reads, single-statement MVCC `verify_chain()`, exact-schema domain-tagged checkpoint anchors, atomic lease claims (`FOR UPDATE SKIP LOCKED` on PG), `requeue_outbox()` audited recovery, and `outbox_state_counts()`.
+
 ## 1. Architecture Overview & Guarantees
 
 ZeroLoop provides SQLite WAL event-sourcing for autonomous agents with **zero third-party Python dependencies**:
