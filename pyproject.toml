@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "creativeuncommons-zeroloop"
+version = "2.0.0"
+authors = [{ name = "J.C. Van Ocker", email = "jc@creativeuncommonssoftware.com" }]
+description = "Zero-dependency crash-proof durable agent state machine with SHA-256 SQLite WAL chaining and audit outbox."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = []
+
+[project.urls]
+Homepage = "https://creativeuncommonssoftware.com/zerostack/"
+Repository = "https://github.com/creativeuncommons/ZeroLoop.git"
+Issues = "https://github.com/creativeuncommons/ZeroLoop/issues"
+
+[project.scripts]
+zeroloop = "zeroloop.cli:main"
+
+[tool.setuptools]
+packages = ["zeroloop"]
+
+[tool.setuptools.package-dir]
+zeroloop = "zeroloop-py"

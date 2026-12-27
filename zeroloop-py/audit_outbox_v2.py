@@ -132,7 +132,10 @@ class AuditEventRecord:
 
 
 def _canon_jcs(obj: Any) -> str:
-    from zeromcp_jcs import jcs_dumps
+    try:
+        from zeromcp_jcs import jcs_dumps
+    except ImportError:
+        from zeromcp.zeromcp_jcs import jcs_dumps
     return jcs_dumps(obj)
 
 
@@ -652,7 +655,10 @@ class AuditOutboxV2:
             if self._byok_guard is None or getattr(self._byok_guard, "provider", None) is None:
                 raise AuditOutboxError("BYOK_REQUIRED", "BYOKGuard required to decrypt audit payload")
             from zerostack.byok import BYOKEnvelope
-            from zeromcp_jcs import parse_json_strict
+            try:
+                from zeromcp_jcs import parse_json_strict
+            except ImportError:
+                from zeromcp.zeromcp_jcs import parse_json_strict
             d = parse_json_strict(blob)
             env = BYOKEnvelope(
                 envelope_version=d["envelope_version"],
