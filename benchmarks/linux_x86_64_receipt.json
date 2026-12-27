@@ -1,15 +1,15 @@
 {
   "package": "ZeroLoop",
   "metadata": {
-    "timestamp_utc": "2026-12-27T03:04:40.549276+00:00",
+    "timestamp_utc": "2026-12-27T07:38:21.598239+00:00",
     "git_sha": "workspace",
     "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
     "machine": "x86_64",
     "cpu_count": 2,
     "python_version": "3.13.18",
-    "peak_rss_mb": 32.33,
+    "peak_rss_mb": 32.61,
     "quick": false,
-    "total_elapsed_s": 5.637
+    "total_elapsed_s": 5.832
   },
   "stress": {
     "sigkill_chaos": {
@@ -18,7 +18,7 @@
       "chains_verified": 12,
       "external_ledger_corruptions_or_dups": 0,
       "duplicates_prevented_by_idempotency": 36,
-      "elapsed_s": 2.325,
+      "elapsed_s": 2.677,
       "passed": true
     },
     "multiprocess_wal": {
@@ -26,12 +26,12 @@
       "expected_events": 2000,
       "verified_events": 2000,
       "chain_ok": true,
-      "elapsed_s": 0.946
+      "elapsed_s": 0.982
     },
     "sharded_subdirs": {
       "loops_created": 100,
       "loops_listed": 100,
-      "elapsed_s": 2.15,
+      "elapsed_s": 1.976,
       "passed": true
     },
     "passed": true
@@ -43,23 +43,23 @@
       "attack_vector": "Modify stored payload_json",
       "classification": "BLOCKED_BY_DEFAULT",
       "details": "verify_chain -> ok=False, msg=Tampered event payload at event 2",
-      "latency_ms": 31.643
+      "latency_ms": 28.766
     },
     {
       "id": "ZL-SEC-02",
       "category": "TamperDetection",
       "attack_vector": "Delete middle event row",
       "classification": "BLOCKED_BY_DEFAULT",
-      "details": "verify_chain -> ok=False, msg=Broken link at event 3: expected prev_hash 86cd8133be9e16d17e7b269064232cc3ff0575b84b7d87fa3f5f08f6b544afcf, got 376bbc2028ab2a89e7e81ce49fe0e80fbb1598d2494d40340905709cee1115db",
-      "latency_ms": 29.518
+      "details": "verify_chain -> ok=False, msg=Broken link at event 3: expected prev_hash 74b7dea2184c982f7592a46a6f0c6f19a216148f0ef9ecff9cb96a511714ec86, got 5bd320e3c720d2d3cb259c8f07ec2b0822e37591081f9043e190f24ce6ee80c0",
+      "latency_ms": 27.582
     },
     {
       "id": "ZL-SEC-03",
       "category": "TamperDetection",
       "attack_vector": "Modify prev_event_hash link",
       "classification": "BLOCKED_BY_DEFAULT",
-      "details": "verify_chain -> ok=False, msg=Broken link at event 3: expected prev_hash a75601863ee91c811f8914c13c2bdc3f3933380b7bd57b57aa0bbd33eeab8df0, got deadbeef",
-      "latency_ms": 30.115
+      "details": "verify_chain -> ok=False, msg=Broken link at event 3: expected prev_hash a613d8c5581109288e7029cb7090fdb9057a9681450310012faa5170ec0725f5, got deadbeef",
+      "latency_ms": 26.72
     },
     {
       "id": "ZL-SEC-04",
@@ -67,7 +67,7 @@
       "attack_vector": "Modify event_hash directly",
       "classification": "BLOCKED_BY_DEFAULT",
       "details": "verify_chain -> ok=False, msg=Tampered event payload at event 1",
-      "latency_ms": 31.273
+      "latency_ms": 28.007
     },
     {
       "id": "ZL-SEC-05",
@@ -75,7 +75,7 @@
       "attack_vector": "DurableLoop(loop_id='../../evil')",
       "classification": "BLOCKED_BY_DEFAULT",
       "details": "Invalid loop_id '../../evil': must match ^[A-Za-z0-9_-]{1,64}$",
-      "latency_ms": 0.037
+      "latency_ms": 0.051
     },
     {
       "id": "ZL-SEC-06",
@@ -83,7 +83,7 @@
       "attack_vector": "resolve_journal_path('../../evil')",
       "classification": "BLOCKED_BY_DEFAULT",
       "details": "Invalid loop_id '../../evil': must match ^[A-Za-z0-9_-]{1,64}$",
-      "latency_ms": 0.007
+      "latency_ms": 0.006
     },
     {
       "id": "ZL-SEC-07",
@@ -91,7 +91,7 @@
       "attack_vector": "SQL injection string in step_name/payload",
       "classification": "BLOCKED_BY_DEFAULT",
       "details": "chain_verified=True, events=6",
-      "latency_ms": 20.903
+      "latency_ms": 19.775
     },
     {
       "id": "ZL-SEC-08",
@@ -99,7 +99,7 @@
       "attack_vector": "45-level nested dict",
       "classification": "BLOCKED_BY_DEFAULT",
       "details": "ZeroLoopPayloadLimitError: ZeroLoop payload exceeds max nesting depth (32)",
-      "latency_ms": 0.063
+      "latency_ms": 0.049
     },
     {
       "id": "ZL-SEC-09",
@@ -115,7 +115,7 @@
       "attack_vector": "Oversized payload > MAX_PAYLOAD_BYTES rejected",
       "classification": "BLOCKED_BY_DEFAULT",
       "details": "ZeroLoop payload exceeds max size (1048576 bytes)",
-      "latency_ms": 5.226
+      "latency_ms": 4.962
     }
   ],
   "security_summary": {
