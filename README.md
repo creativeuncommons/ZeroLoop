@@ -99,6 +99,11 @@ print(receipt.render())
 * **Interrupted `RUNNING` Loop (Process Crash):** Re-open with `loop = DurableLoop.load("agent_order_9a8f")` (increments `crash_recoveries`). Re-running steps from the top advances the replay cursor across already-completed steps and replays `COMMITTED` tool outputs. If a tool crashed mid-flight (`CLAIMED`/`INDETERMINATE`), `LoopReconciliationRequired` is raised so operators can reconcile via `loop.reconcile_tool_call(...)`.
 * **Suspended `PAUSED` Loop (Human Approval):** `loop.pause(reason=..., checkpoint=...)` persists context and halts execution (`LoopPausedException`). Only `PAUSED` loops accept `loop.resume(approval_payload)` or `--resume`.
 
+### Standalone `v2.0.0` Audit Outbox (`AuditOutboxV2` — No Full ZeroStack Required)
+Use `zeroloop-py/audit_outbox_v2.py` standalone on SQLite WAL or PostgreSQL for hash-chained event logging with separated erasable payloads (`ERASURE_TOMBSTONE`), atomic export leases, and `requeue_outbox()` (optional `BYOKGuard` encryption).
+
+> **Common 2-Package Pairing:** Pair **ZeroLoop + [AgentTrace](https://github.com/creativeuncommons/AgentTrace)** (durable audit outbox + `OTLPHTTPExporterV2`) or **ZeroLoop + [ZeroLeak](https://github.com/creativeuncommons/ZeroLeak)** (mask step payloads before journaling). Need the full 6-engine stack? See [ZeroStack](https://github.com/creativeuncommons/ZeroStack).
+
 ```bash
 # Resume a PAUSED loop from repo root (non-secret approval metadata):
 python3 zeroloop-py/zeroloop.py --resume agent_order_9a8f --approval '{"approved": true, "reviewer": "ops_oncall", "ticket": "CHG-4021"}'
