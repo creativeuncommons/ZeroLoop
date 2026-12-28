@@ -498,30 +498,65 @@ def _iter_journal_db_paths(storage_dir: str) -> List[str]:
 
 @contextlib.contextmanager
 def _journal_file_lock(db_path: str, *, non_blocking: bool = False, cleanup_lock: bool = False):
-    """Advisory cross-process lock scoping prune/open coordination."""
-    if fcntl is None:
-        yield True
-        return
+    """Advisory cross-process lock scoping prune/open coordination (POSIX flock + Windows msvcrt)."""
     lock_path = f"{os.path.abspath(db_path)}.lock"
     fd = None
     acquired = False
+    use_msvcrt = False
+    msvcrt_mod = None
     try:
         os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
-        try:
-            fcntl.flock(fd, flags)
+        if fcntl is not None:
+            flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
+            try:
+                fcntl.flock(fd, flags)
+                acquired = True
+            except BlockingIOError:
+                acquired = False
+        elif sys.platform == "win32":
+            import msvcrt as _msvcrt
+            msvcrt_mod = _msvcrt
+            use_msvcrt = True
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\x00")
+                    os.lseek(fd, 0, os.SEEK_SET)
+                if non_blocking:
+                    try:
+                        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                        acquired = True
+                    except OSError:
+                        acquired = False
+                else:
+                    while True:
+                        try:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+                            acquired = True
+                            break
+                        except OSError:
+                            time.sleep(0.01)
+            except OSError:
+                acquired = False
+        else:
             acquired = True
-        except BlockingIOError:
-            acquired = False
         yield acquired
     finally:
         if fd is not None:
             if acquired:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                elif use_msvcrt and msvcrt_mod is not None:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt_mod.locking(fd, msvcrt_mod.LK_UNLCK, 1)
+                    except OSError:
+                        pass
             try:
                 os.close(fd)
             except OSError:
