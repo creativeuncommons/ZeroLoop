@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "creativeuncommons-zeroloop"
-version = "2.0.0"
+version = "2.1.0"
 authors = [{ name = "J.C. Van Ocker", email = "jc@creativeuncommonssoftware.com" }]
 description = "Zero-dependency crash-proof durable agent state machine with SHA-256 SQLite WAL chaining and audit outbox."
 readme = "README.md"
