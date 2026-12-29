@@ -569,6 +569,30 @@ class AuditOutboxV2:
 
     def _init_schema(self) -> None:
         with self._tx() as tx:
+            if tx.is_postgres:
+                # Allow least-privilege DML-only runtime roles (without CREATE/ALTER on `public`)
+                # when tables, migration columns, and export index are pre-created by init-app-role.sql.
+                req_tables = (self._t_chain, self._t_payload)
+                found_tables = {
+                    str(r[0])
+                    for r in tx.fetchall(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = current_schema() AND table_name IN (?, ?)",
+                        req_tables,
+                    )
+                }
+                if all(t in found_tables for t in req_tables):
+                    found_cols = {
+                        str(r[0])
+                        for r in tx.fetchall(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema = current_schema() AND table_name = ? "
+                            "AND column_name IN ('claim_token', 'claim_expires_at_ms')",
+                            (self._t_chain,),
+                        )
+                    }
+                    if "claim_token" in found_cols and "claim_expires_at_ms" in found_cols:
+                        return
             pk_def = "BIGINT PRIMARY KEY" if tx.is_postgres else "INTEGER PRIMARY KEY"
             ts_type = "BIGINT" if tx.is_postgres else "INTEGER"
             if not tx.is_postgres:
